@@ -171,15 +171,16 @@ func (p *Pool) SetTriggersEnabled(enabled bool) {
 	p.state.triggersEnabled = enabled
 }
 
-func (p *Pool) BeginTx(ctx context.Context, _ pgx.TxOptions) (pgx.Tx, error) {
+func (p *Pool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
 	tx := &simTx{
-		pool:    p,
-		working: cloneState(p.state),
-		txSeq:   p.txCounter.Add(1),
+		pool:        p,
+		working:     cloneState(p.state),
+		txSeq:       p.txCounter.Add(1),
+		bypass40001: opts.AccessMode == pgx.ReadOnly,
 	}
 	return tx, nil
 }

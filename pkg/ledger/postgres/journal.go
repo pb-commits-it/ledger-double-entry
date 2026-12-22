@@ -125,10 +125,6 @@ func appendJournalEntryPG(
 	return entry, nil
 }
 
-func computeStoredEntryHashPG(_ uint64, _ [32]byte, _, _, _ string, _ int64, _ []ledger.Leg) [32]byte {
-	return [32]byte{}
-}
-
-func (s *Store) VerifyIntegrity(_ context.Context, _ string) (ledger.AuditReceipt, error) {
-	return ledger.AuditReceipt{}, ledger.ErrNotImplemented
+func computeStoredEntryHashPG(seq uint64, prev [32]byte, tenantID, idemKey, currency string, committedNs int64, legs []ledger.Leg) [32]byte {
+	return ledger.ComputeEntryHash(seq, prev, tenantID, idemKey, currency, committedNs, legs)
 }
