@@ -3,18 +3,53 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
 )
 
-// Store implements ledger.Engine backed by SQLite in WAL mode.
+// Store implements ledger.Engine backed by pure-Go SQLite in WAL mode.
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	writeMu sync.Mutex
 }
 
-func Open(_ context.Context, _ string) (*Store, error) {
-	return &Store{}, nil
+func buildSQLiteDSN(dsn string) (string, bool) {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" || trimmed == ":memory:" {
+		return ":memory:", true
+	}
+	sep := "?"
+	if strings.Contains(trimmed, "?") {
+		sep = "&"
+	}
+	return trimmed + sep + "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(15000)&_txlock=immediate", false
+}
+
+func Open(ctx context.Context, dsn string) (*Store, error) {
+	fullDSN, inMem := buildSQLiteDSN(dsn)
+	db, err := sql.Open("sqlite", fullDSN)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite open: %w", err)
+	}
+	if inMem {
+		db.SetMaxOpenConns(1)
+	} else {
+		db.SetMaxOpenConns(16)
+		db.SetMaxIdleConns(16)
+	}
+	s := &Store{db: db}
+	if err := s.Migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 func (s *Store) DB() *sql.DB { return s.db }
@@ -26,34 +61,159 @@ func (s *Store) Close() error {
 	return nil
 }
 
-func (s *Store) CreateAccount(_ context.Context, _ ledger.CreateAccountReq) (ledger.Account, error) {
-	return ledger.Account{}, ledger.ErrNotImplemented
+func (s *Store) Migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys = ON;"); err != nil {
+		return fmt.Errorf("enable foreign_keys: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, schemaDDL); err != nil {
+		return fmt.Errorf("apply sqlite schema: %w", err)
+	}
+	return nil
 }
 
-func (s *Store) PostTransfer(_ context.Context, _ ledger.PostCommand) (ledger.JournalEntry, error) {
-	return ledger.JournalEntry{}, ledger.ErrNotImplemented
+func (s *Store) CreateAccount(ctx context.Context, req ledger.CreateAccountReq) (ledger.Account, error) {
+	validReq, err := ledger.ValidateCreateAccount(req)
+	if err != nil {
+		return ledger.Account{}, err
+	}
+	nowNs := time.Now().UTC().UnixNano()
+	zeroHash := make([]byte, 32)
+	nonNeg := 0
+	if validReq.EnforceNonNegative {
+		nonNeg = 1
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO tenant_heads (tenant_id, last_seq, last_hash) VALUES (?, 0, ?) ON CONFLICT(tenant_id) DO NOTHING`,
+			validReq.TenantID, zeroHash,
+		); err != nil {
+			return err
+		}
+		_, err := conn.ExecContext(ctx,
+			`INSERT INTO accounts (tenant_id, account_id, name, currency, normal_side, enforce_non_negative, created_ns)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			validReq.TenantID, validReq.AccountID, validReq.Name, validReq.Currency,
+			int(validReq.NormalSide), nonNeg, nowNs,
+		)
+		if isUniqueViolation(err) {
+			return ledger.ErrAccountExists
+		}
+		return err
+	})
+	if err != nil {
+		return ledger.Account{}, err
+	}
+
+	return ledger.Account{
+		TenantID:           validReq.TenantID,
+		AccountID:          validReq.AccountID,
+		Name:               validReq.Name,
+		Currency:           validReq.Currency,
+		NormalSide:         validReq.NormalSide,
+		EnforceNonNegative: validReq.EnforceNonNegative,
+		CreatedAt:          time.Unix(0, nowNs).UTC(),
+	}, nil
 }
 
-func (s *Store) PlaceHold(_ context.Context, _ ledger.HoldCommand) (ledger.Hold, error) {
-	return ledger.Hold{}, ledger.ErrNotImplemented
+func (s *Store) PostTransfer(ctx context.Context, cmd ledger.PostCommand) (ledger.JournalEntry, error) {
+	validCmd, deltas, err := ledger.ValidatePostCommand(cmd)
+	if err != nil {
+		return ledger.JournalEntry{}, err
+	}
+	reqHash := ledger.ComputeTransferRequestHash(validCmd)
+
+	if entry, ok, err := checkIdempotentJournal(ctx, s.db, validCmd.TenantID, validCmd.IdempotencyKey, reqHash); err != nil || ok {
+		return entry, err
+	}
+
+	rawIDs := make([]string, 0, len(deltas))
+	for id := range deltas {
+		rawIDs = append(rawIDs, id)
+	}
+	sortedIDs := ledger.CanonicalUniqueAccountIDs(rawIDs)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	var result ledger.JournalEntry
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if existing, ok, err := checkIdempotentJournal(ctx, conn, validCmd.TenantID, validCmd.IdempotencyKey, reqHash); err != nil || ok {
+			result = existing
+			return err
+		}
+		accts, err := loadAccountsCanonical(ctx, conn, validCmd.TenantID, sortedIDs)
+		if err != nil {
+			return err
+		}
+		for _, id := range sortedIDs {
+			acct := accts[id]
+			if acct.currency != validCmd.Currency {
+				return ledger.ErrCurrencyMismatch
+			}
+			d := deltas[id]
+			if acct.postedDebits, err = ledger.CheckedAddInt64(acct.postedDebits, d[0]); err != nil {
+				return err
+			}
+			if acct.postedCredits, err = ledger.CheckedAddInt64(acct.postedCredits, d[1]); err != nil {
+				return err
+			}
+			bal, err := ledger.ComputeAccountBalance(
+				validCmd.TenantID, acct.accountID, acct.currency, acct.normalSide, acct.enforceNonNeg,
+				acct.postedDebits, acct.postedCredits, acct.pendingDebits, acct.pendingCredits,
+			)
+			if err != nil {
+				return err
+			}
+			if acct.enforceNonNeg && bal.Available < 0 {
+				return ledger.ErrInsufficientFunds
+			}
+		}
+		for _, id := range sortedIDs {
+			acct := accts[id]
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE accounts SET posted_debits = ?, posted_credits = ? WHERE tenant_id = ? AND account_id = ?`,
+				acct.postedDebits, acct.postedCredits, validCmd.TenantID, id,
+			); err != nil {
+				return err
+			}
+		}
+		var err2 error
+		result, err2 = appendJournalEntrySQLite(
+			ctx, conn, validCmd.TenantID, ledger.EntryTransfer, validCmd.IdempotencyKey,
+			"", validCmd.Currency, validCmd.Legs, validCmd.MetadataJSON, reqHash,
+		)
+		return err2
+	})
+	return result, err
 }
 
-func (s *Store) CaptureHold(_ context.Context, _ ledger.CaptureCommand) (ledger.JournalEntry, error) {
-	return ledger.JournalEntry{}, ledger.ErrNotImplemented
-}
-
-func (s *Store) VoidHold(_ context.Context, _, _, _ string) (ledger.JournalEntry, error) {
-	return ledger.JournalEntry{}, ledger.ErrNotImplemented
-}
-
-func (s *Store) SweepExpiredHolds(_ context.Context, _ time.Time, _ int) (int, error) {
-	return 0, ledger.ErrNotImplemented
-}
-
-func (s *Store) GetBalance(_ context.Context, _, _ string) (ledger.AccountBalance, error) {
-	return ledger.AccountBalance{}, ledger.ErrNotImplemented
-}
-
-func (s *Store) VerifyIntegrity(_ context.Context, _ string) (ledger.AuditReceipt, error) {
-	return ledger.AuditReceipt{}, ledger.ErrNotImplemented
+func (s *Store) GetBalance(ctx context.Context, tenantID, accountID string) (ledger.AccountBalance, error) {
+	tID, err := ledger.ValidateIdentifier(tenantID, "tenant_id")
+	if err != nil {
+		return ledger.AccountBalance{}, err
+	}
+	aID, err := ledger.ValidateIdentifier(accountID, "account_id")
+	if err != nil {
+		return ledger.AccountBalance{}, err
+	}
+	var currency string
+	var normalSide ledger.NormalSide
+	var nonNeg int
+	var pDeb, pCred, pendDeb, pendCred int64
+	err = s.db.QueryRowContext(ctx,
+		`SELECT currency, normal_side, enforce_non_negative, posted_debits, posted_credits, pending_debits, pending_credits
+		 FROM accounts WHERE tenant_id = ? AND account_id = ?`,
+		tID, aID,
+	).Scan(&currency, &normalSide, &nonNeg, &pDeb, &pCred, &pendDeb, &pendCred)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ledger.AccountBalance{}, ledger.ErrAccountNotFound
+	}
+	if err != nil {
+		return ledger.AccountBalance{}, err
+	}
+	return ledger.ComputeAccountBalance(tID, aID, currency, normalSide, nonNeg != 0, pDeb, pCred, pendDeb, pendCred)
 }
