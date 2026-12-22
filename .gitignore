@@ -1,0 +1,22 @@
+# Binaries and coverage artifacts
+/bin/
+/ledgerd
+/ledgerctl
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Temporary SQLite databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# OS metadata
+.DS_Store
