@@ -92,6 +92,9 @@ func appendJournalEntrySQLite(
 		return ledger.JournalEntry{}, err
 	}
 
+	if legs == nil {
+		legs = []ledger.Leg{}
+	}
 	entry := ledger.JournalEntry{
 		EntryID:        entryID,
 		TenantID:       tenantID,
@@ -124,22 +127,6 @@ func appendJournalEntrySQLite(
 
 func computeStoredEntryHash(_ uint64, _ [32]byte, _, _, _ string, _ int64, _ []ledger.Leg) [32]byte {
 	return [32]byte{}
-}
-
-func (s *Store) PlaceHold(_ context.Context, _ ledger.HoldCommand) (ledger.Hold, error) {
-	return ledger.Hold{}, ledger.ErrNotImplemented
-}
-
-func (s *Store) CaptureHold(_ context.Context, _ ledger.CaptureCommand) (ledger.JournalEntry, error) {
-	return ledger.JournalEntry{}, ledger.ErrNotImplemented
-}
-
-func (s *Store) VoidHold(_ context.Context, _, _, _ string) (ledger.JournalEntry, error) {
-	return ledger.JournalEntry{}, ledger.ErrNotImplemented
-}
-
-func (s *Store) SweepExpiredHolds(_ context.Context, _ time.Time, _ int) (int, error) {
-	return 0, ledger.ErrNotImplemented
 }
 
 func (s *Store) VerifyIntegrity(_ context.Context, _ string) (ledger.AuditReceipt, error) {

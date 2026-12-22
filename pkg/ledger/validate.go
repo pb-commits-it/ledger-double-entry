@@ -110,6 +110,9 @@ func ValidatePostCommand(cmd PostCommand) (PostCommand, map[string][2]int64, err
 	if cmd.IdempotencyKey, err = ValidateIdentifier(cmd.IdempotencyKey, "idempotency_key"); err != nil {
 		return PostCommand{}, nil, err
 	}
+	if err := rejectReservedIdemPrefix(cmd.IdempotencyKey); err != nil {
+		return PostCommand{}, nil, err
+	}
 	if cmd.Currency, err = ValidateCurrency(cmd.Currency); err != nil {
 		return PostCommand{}, nil, err
 	}
