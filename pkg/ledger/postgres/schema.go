@@ -1,0 +1,111 @@
+package postgres
+
+const schemaDDL = `
+CREATE TABLE IF NOT EXISTS tenant_heads (
+    tenant_id TEXT PRIMARY KEY,
+    last_seq  BIGINT NOT NULL CHECK (last_seq >= 0),
+    last_hash BYTEA NOT NULL CHECK (octet_length(last_hash) = 32)
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    tenant_id            TEXT NOT NULL,
+    account_id           TEXT NOT NULL,
+    name                 TEXT NOT NULL,
+    currency             TEXT NOT NULL,
+    normal_side          SMALLINT NOT NULL CHECK (normal_side IN (1, 2)),
+    enforce_non_negative BOOLEAN NOT NULL DEFAULT FALSE,
+    posted_debits        BIGINT NOT NULL DEFAULT 0 CHECK (posted_debits >= 0),
+    posted_credits       BIGINT NOT NULL DEFAULT 0 CHECK (posted_credits >= 0),
+    pending_debits       BIGINT NOT NULL DEFAULT 0 CHECK (pending_debits >= 0),
+    pending_credits      BIGINT NOT NULL DEFAULT 0 CHECK (pending_credits >= 0),
+    created_ns           BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id, account_id)
+);
+
+CREATE TABLE IF NOT EXISTS journal_entries (
+    tenant_id       TEXT NOT NULL,
+    seq             BIGINT NOT NULL CHECK (seq >= 1),
+    entry_id        TEXT NOT NULL,
+    entry_type      TEXT NOT NULL CHECK (entry_type IN ('transfer', 'hold_capture', 'hold_void', 'hold_expired')),
+    idempotency_key TEXT NOT NULL,
+    hold_id         TEXT NOT NULL DEFAULT '',
+    currency        TEXT NOT NULL,
+    metadata_json   TEXT NOT NULL DEFAULT '{}',
+    committed_ns    BIGINT NOT NULL,
+    prev_hash       BYTEA NOT NULL CHECK (octet_length(prev_hash) = 32),
+    entry_hash      BYTEA NOT NULL CHECK (octet_length(entry_hash) = 32),
+    PRIMARY KEY (tenant_id, seq),
+    UNIQUE (tenant_id, entry_id),
+    UNIQUE (tenant_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS ledger_postings (
+    tenant_id    TEXT NOT NULL,
+    entry_seq    BIGINT NOT NULL,
+    leg_index    INTEGER NOT NULL CHECK (leg_index >= 0),
+    entry_id     TEXT NOT NULL,
+    account_id   TEXT NOT NULL,
+    direction    SMALLINT NOT NULL CHECK (direction IN (1, 2)),
+    amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
+    PRIMARY KEY (tenant_id, entry_seq, leg_index),
+    FOREIGN KEY (tenant_id, entry_seq) REFERENCES journal_entries(tenant_id, seq),
+    FOREIGN KEY (tenant_id, account_id) REFERENCES accounts(tenant_id, account_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_postings_account
+    ON ledger_postings(tenant_id, account_id);
+
+CREATE TABLE IF NOT EXISTS holds (
+    tenant_id         TEXT NOT NULL,
+    hold_id           TEXT NOT NULL,
+    idempotency_key   TEXT NOT NULL,
+    debit_account_id  TEXT NOT NULL,
+    credit_account_id TEXT NOT NULL,
+    currency          TEXT NOT NULL,
+    amount_minor      BIGINT NOT NULL CHECK (amount_minor > 0),
+    captured_minor    BIGINT NOT NULL DEFAULT 0 CHECK (captured_minor >= 0 AND captured_minor <= amount_minor),
+    status            TEXT NOT NULL CHECK (status IN ('active', 'captured', 'voided', 'expired')),
+    capture_entry_id  TEXT NOT NULL DEFAULT '',
+    expires_ns        BIGINT NOT NULL,
+    created_ns        BIGINT NOT NULL,
+    updated_ns        BIGINT NOT NULL,
+    metadata_json     TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (tenant_id, hold_id),
+    UNIQUE (tenant_id, idempotency_key),
+    FOREIGN KEY (tenant_id, debit_account_id) REFERENCES accounts(tenant_id, account_id),
+    FOREIGN KEY (tenant_id, credit_account_id) REFERENCES accounts(tenant_id, account_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_holds_expiry
+    ON holds(status, expires_ns);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    tenant_id     TEXT NOT NULL,
+    idem_key      TEXT NOT NULL,
+    op_type       TEXT NOT NULL,
+    request_hash  BYTEA NOT NULL CHECK (octet_length(request_hash) = 32),
+    response_json TEXT NOT NULL,
+    created_ns    BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id, idem_key)
+);
+
+CREATE OR REPLACE FUNCTION ledger_prevent_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION 'ledger: % is append-only; % prohibited', TG_TABLE_NAME, TG_OP
+        USING ERRCODE = '23000';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_journal_entries_immutable ON journal_entries;
+CREATE TRIGGER trg_journal_entries_immutable
+BEFORE UPDATE OR DELETE ON journal_entries
+FOR EACH ROW EXECUTE FUNCTION ledger_prevent_mutation();
+
+DROP TRIGGER IF EXISTS trg_ledger_postings_immutable ON ledger_postings;
+CREATE TRIGGER trg_ledger_postings_immutable
+BEFORE UPDATE OR DELETE ON ledger_postings
+FOR EACH ROW EXECUTE FUNCTION ledger_prevent_mutation();
+`

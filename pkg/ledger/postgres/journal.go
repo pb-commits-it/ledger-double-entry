@@ -1,0 +1,134 @@
+package postgres
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
+)
+
+type pgRowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func checkIdempotentJournalPG(ctx context.Context, q pgRowQuerier, tenantID, idemKey string, reqHash [32]byte) (ledger.JournalEntry, bool, error) {
+	var storedHash []byte
+	var respJSON string
+	err := q.QueryRow(ctx,
+		`SELECT request_hash, response_json FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2`,
+		tenantID, idemKey,
+	).Scan(&storedHash, &respJSON)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ledger.JournalEntry{}, false, nil
+	}
+	if err != nil {
+		return ledger.JournalEntry{}, false, err
+	}
+	if !bytes.Equal(storedHash, reqHash[:]) {
+		return ledger.JournalEntry{}, false, ledger.ErrIdempotencyConflict
+	}
+	var entry ledger.JournalEntry
+	if err := json.Unmarshal([]byte(respJSON), &entry); err != nil {
+		return ledger.JournalEntry{}, false, err
+	}
+	entry.Replayed = true
+	return entry, true, nil
+}
+
+func appendJournalEntryPG(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, entryType, idemKey, holdID, currency string,
+	legs []ledger.Leg,
+	metadataJSON []byte,
+	reqHash [32]byte,
+) (ledger.JournalEntry, error) {
+	var lastSeq int64
+	var prevHashBytes []byte
+	if err := tx.QueryRow(ctx,
+		`SELECT last_seq, last_hash FROM tenant_heads WHERE tenant_id = $1 FOR UPDATE`,
+		tenantID,
+	).Scan(&lastSeq, &prevHashBytes); err != nil {
+		return ledger.JournalEntry{}, err
+	}
+	seqI64, err := ledger.CheckedAddInt64(lastSeq, 1)
+	if err != nil {
+		return ledger.JournalEntry{}, err
+	}
+	nextSeq := uint64(seqI64)
+	nowNs := time.Now().UTC().UnixNano()
+	entryID := ledger.DeterministicID("jrn", tenantID, idemKey)
+
+	var prevArr [32]byte
+	copy(prevArr[:], prevHashBytes)
+	entryHash := computeStoredEntryHashPG(nextSeq, prevArr, tenantID, idemKey, currency, nowNs, legs)
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO journal_entries (tenant_id, seq, entry_id, entry_type, idempotency_key, hold_id, currency, metadata_json, committed_ns, prev_hash, entry_hash)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		tenantID, seqI64, entryID, entryType, idemKey, holdID, currency, string(metadataJSON), nowNs, prevArr[:], entryHash[:],
+	); err != nil {
+		return ledger.JournalEntry{}, err
+	}
+
+	for idx, leg := range legs {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO ledger_postings (tenant_id, entry_seq, leg_index, entry_id, account_id, direction, amount_minor)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			tenantID, seqI64, idx, entryID, leg.AccountID, int(leg.Direction), leg.AmountMinor,
+		); err != nil {
+			return ledger.JournalEntry{}, err
+		}
+	}
+
+	if _, err := tx.Exec(ctx,
+		`UPDATE tenant_heads SET last_seq = $1, last_hash = $2 WHERE tenant_id = $3`,
+		seqI64, entryHash[:], tenantID,
+	); err != nil {
+		return ledger.JournalEntry{}, err
+	}
+
+	if legs == nil {
+		legs = []ledger.Leg{}
+	}
+	entry := ledger.JournalEntry{
+		EntryID:        entryID,
+		TenantID:       tenantID,
+		Seq:            nextSeq,
+		EntryType:      entryType,
+		IdempotencyKey: idemKey,
+		HoldID:         holdID,
+		Currency:       currency,
+		Legs:           legs,
+		MetadataJSON:   json.RawMessage(metadataJSON),
+		PrevHash:       hex.EncodeToString(prevArr[:]),
+		EntryHash:      hex.EncodeToString(entryHash[:]),
+		CommittedAt:    time.Unix(0, nowNs).UTC(),
+		Replayed:       false,
+	}
+	respBytes, err := json.Marshal(entry)
+	if err != nil {
+		return ledger.JournalEntry{}, err
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO idempotency_keys (tenant_id, idem_key, op_type, request_hash, response_json, created_ns)
+		 VALUES ($1, $2, $3, $4, $5, $6)`,
+		tenantID, idemKey, entryType, reqHash[:], string(respBytes), nowNs,
+	); err != nil {
+		return ledger.JournalEntry{}, err
+	}
+	return entry, nil
+}
+
+func computeStoredEntryHashPG(_ uint64, _ [32]byte, _, _, _ string, _ int64, _ []ledger.Leg) [32]byte {
+	return [32]byte{}
+}
+
+func (s *Store) VerifyIntegrity(_ context.Context, _ string) (ledger.AuditReceipt, error) {
+	return ledger.AuditReceipt{}, ledger.ErrNotImplemented
+}
