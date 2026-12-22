@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -16,20 +15,9 @@ import (
 
 // Store implements ledger.Engine backed by pure-Go SQLite in WAL mode.
 type Store struct {
-	db      *sql.DB
-	writeMu sync.Mutex
-}
-
-func buildSQLiteDSN(dsn string) (string, bool) {
-	trimmed := strings.TrimSpace(dsn)
-	if trimmed == "" || trimmed == ":memory:" {
-		return ":memory:", true
-	}
-	sep := "?"
-	if strings.Contains(trimmed, "?") {
-		sep = "&"
-	}
-	return trimmed + sep + "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(15000)&_txlock=immediate", false
+	db        *sql.DB
+	writeMu   sync.Mutex
+	writeConn *sql.Conn
 }
 
 func Open(ctx context.Context, dsn string) (*Store, error) {
@@ -55,10 +43,16 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 func (s *Store) DB() *sql.DB { return s.db }
 
 func (s *Store) Close() error {
-	if s.db != nil {
-		return s.db.Close()
+	s.writeMu.Lock()
+	if s.writeConn != nil {
+		_ = s.writeConn.Close()
+		s.writeConn = nil
 	}
-	return nil
+	s.writeMu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	return s.db.Close()
 }
 
 func (s *Store) Migrate(ctx context.Context) error {

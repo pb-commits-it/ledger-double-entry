@@ -47,21 +47,36 @@ func isImmutableTriggerErr(err error) bool {
 	return strings.Contains(err.Error(), "append-only")
 }
 
-// withImmediateTx acquires a single *sql.Conn and starts an explicit BEGIN IMMEDIATE transaction
-// so writers serialize cleanly under WAL without SQLite deferred-upgrade deadlocks.
+func buildSQLiteDSN(dsn string) (string, bool) {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" || trimmed == ":memory:" {
+		return ":memory:", true
+	}
+	sep := "?"
+	if strings.Contains(trimmed, "?") {
+		sep = "&"
+	}
+	return trimmed + sep + "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(15000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-64000)&_txlock=immediate", false
+}
+
+// withImmediateTx reuses s.writeConn (caller holds s.writeMu) and starts an explicit
+// BEGIN IMMEDIATE transaction so writers serialize cleanly without pool checkout overhead.
 func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
 	const maxBusyRetries = 64
 	for attempt := 0; attempt <= maxBusyRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		conn, err := s.db.Conn(ctx)
-		if err != nil {
-			return err
+		if s.writeConn == nil {
+			c, err := s.db.Conn(ctx)
+			if err != nil {
+				return err
+			}
+			s.writeConn = c
 		}
+		conn := s.writeConn
 
 		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-			_ = conn.Close()
 			if isSQLiteBusy(err) && attempt < maxBusyRetries {
 				backoff := time.Duration(min(attempt+1, 20)) * time.Millisecond
 				select {
@@ -71,15 +86,19 @@ func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) err
 					continue
 				}
 			}
+			_ = conn.Close()
+			s.writeConn = nil
 			return fmt.Errorf("begin immediate: %w", err)
 		}
 
+		var err error
 		committed := false
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
 					_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 					_ = conn.Close()
+					s.writeConn = nil
 					panic(r)
 				}
 			}()
@@ -94,9 +113,11 @@ func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) err
 		}()
 
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			if _, rbErr := conn.ExecContext(context.Background(), "ROLLBACK"); rbErr != nil {
+				_ = conn.Close()
+				s.writeConn = nil
+			}
 		}
-		_ = conn.Close()
 
 		if err != nil && isSQLiteBusy(err) && attempt < maxBusyRetries {
 			backoff := time.Duration(min(attempt+1, 20)) * time.Millisecond
