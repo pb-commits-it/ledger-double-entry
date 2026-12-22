@@ -1,0 +1,176 @@
+openapi: 3.1.0
+info:
+  title: ledger-double-entry HTTP API
+  version: 1.0.0
+  description: Crash-safe double-entry accounting and two-phase pending-hold engine (int64 minor units only).
+  license:
+    name: MIT
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      responses:
+        "200": { description: Engine healthy }
+  /v1/accounts:
+    post:
+      summary: Create a tenant-scoped ledger account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateAccountReq" }
+      responses:
+        "201": { description: Account created }
+        "400": { description: Invalid account parameters }
+        "409": { description: Account ID already exists for tenant }
+  /v1/accounts/{id}/balances:
+    get:
+      summary: Fetch atomic posted, pending, and available balances
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: tenant_id, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Current three-bucket balance snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccountBalance" }
+        "404": { description: Account not found }
+  /v1/transfers:
+    post:
+      summary: Post an atomic balanced multi-leg double-entry transfer
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TransferReq" }
+      responses:
+        "200": { description: Idempotent replay of previously committed entry }
+        "201": { description: New immutable journal entry committed }
+        "409": { description: Idempotency-Key replayed with mutated payload }
+        "413": { description: Request body exceeds 1 MiB limit }
+        "422": { description: Unbalanced legs, currency mismatch, or insufficient available funds }
+  /v1/holds:
+    post:
+      summary: Place a two-phase authorization hold reserving pending outflow
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/HoldReq" }
+      responses:
+        "200": { description: Idempotent replay of existing hold }
+        "201": { description: Hold placed }
+        "409": { description: Idempotency conflict or duplicate hold_id }
+        "422": { description: Insufficient available funds }
+  /v1/holds/{id}/capture:
+    post:
+      summary: Capture up to the held amount and release 100% of remaining pending hold
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, amount_minor]
+              properties:
+                tenant_id: { type: string }
+                amount_minor: { type: integer, format: int64, minimum: 1 }
+      responses:
+        "200": { description: Idempotent replay }
+        "201": { description: Hold captured into journal entry }
+        "409": { description: Hold no longer active or idempotency payload mismatch }
+        "422": { description: Capture exceeds held amount or hold expired }
+  /v1/holds/{id}/void:
+    post:
+      summary: Void an active hold and release 100% of pending funds
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id]
+              properties:
+                tenant_id: { type: string }
+      responses:
+        "200": { description: Idempotent replay }
+        "201": { description: Hold voided }
+        "409": { description: Hold no longer active or idempotency payload mismatch }
+  /v1/audit/verify:
+    get:
+      summary: Stream-verify monotonic SHA-256 hash chain and conservation invariants
+      parameters:
+        - { name: tenant_id, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Chain and trial balance verified }
+        "409": { description: Tampering or conservation violation detected (includes corrupted_seq) }
+components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 128 }
+  schemas:
+    CreateAccountReq:
+      type: object
+      required: [tenant_id, account_id, currency, normal_side]
+      properties:
+        tenant_id: { type: string }
+        account_id: { type: string }
+        name: { type: string }
+        currency: { type: string }
+        normal_side: { type: string, enum: [debit_normal, credit_normal] }
+        enforce_non_negative: { type: boolean }
+    Leg:
+      type: object
+      required: [account_id, direction, amount_minor]
+      properties:
+        account_id: { type: string }
+        direction: { type: string, enum: [debit, credit] }
+        amount_minor: { type: integer, format: int64, minimum: 1 }
+    TransferReq:
+      type: object
+      required: [tenant_id, currency, legs]
+      properties:
+        tenant_id: { type: string }
+        currency: { type: string }
+        legs: { type: array, minItems: 2, items: { $ref: "#/components/schemas/Leg" } }
+    HoldReq:
+      type: object
+      required: [tenant_id, debit_account_id, credit_account_id, currency, amount_minor, expires_at]
+      properties:
+        tenant_id: { type: string }
+        hold_id: { type: string }
+        debit_account_id: { type: string }
+        credit_account_id: { type: string }
+        currency: { type: string }
+        amount_minor: { type: integer, format: int64, minimum: 1 }
+        expires_at: { type: string, format: date-time }
+    AccountBalance:
+      type: object
+      required: [tenant_id, account_id, currency, posted_debits, posted_credits, pending_debits, pending_credits, posted_normal, pending_outflow, available]
+      properties:
+        tenant_id: { type: string }
+        account_id: { type: string }
+        currency: { type: string }
+        posted_debits: { type: integer, format: int64 }
+        posted_credits: { type: integer, format: int64 }
+        pending_debits: { type: integer, format: int64 }
+        pending_credits: { type: integer, format: int64 }
+        posted_normal: { type: integer, format: int64 }
+        pending_outflow: { type: integer, format: int64 }
+        available: { type: integer, format: int64 }

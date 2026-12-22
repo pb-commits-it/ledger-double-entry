@@ -1,0 +1,32 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: testpassword
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24.x"
+          cache: true
+      - name: Check formatting and vet
+        run: test -z "$(gofmt -l .)" && go vet ./...
+      - name: Run race detector suite and 100k SIGKILL + Postgres 17 chaos suite
+        env:
+          DATABASE_URL: "postgres://postgres:testpassword@127.0.0.1:5432/postgres?sslmode=disable"
+        run: |
+          go test -race -count=1 ./...
+          go run ./cmd/ledgerctl chaos-bench --driver sqlite --txns 100000 --workers 32 --sigkill-cycles 10
+          go run ./cmd/ledgerctl chaos-bench --driver postgres --txns 100000 --workers 32 --sigkill-cycles 10

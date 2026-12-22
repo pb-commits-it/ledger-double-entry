@@ -1,0 +1,180 @@
+package httpapi
+
+import (
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
+)
+
+func NewHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+}
+
+func writeEntryOutcome(w http.ResponseWriter, entry ledger.JournalEntry) {
+	status := http.StatusCreated
+	if entry.Replayed {
+		status = http.StatusOK
+		w.Header().Set("X-Idempotent-Replay", "true")
+	} else {
+		w.Header().Set("X-Idempotent-Replay", "false")
+	}
+	writeJSON(w, status, entry)
+}
+
+func NewHandler(eng ledger.Engine) http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("POST /v1/accounts", func(w http.ResponseWriter, r *http.Request) {
+		var req ledger.CreateAccountReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		acct, err := eng.CreateAccount(r.Context(), req)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, acct)
+	})
+
+	mux.HandleFunc("GET /v1/accounts/{id}/balances", func(w http.ResponseWriter, r *http.Request) {
+		bal, err := eng.GetBalance(r.Context(), resolveTenantQuery(r), r.PathValue("id"))
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, bal)
+	})
+
+	mux.HandleFunc("POST /v1/transfers", func(w http.ResponseWriter, r *http.Request) {
+		var req transferReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		idemKey, ok := resolveIdempotencyKey(w, r, req.IdempotencyKey)
+		if !ok {
+			return
+		}
+		entry, err := eng.PostTransfer(r.Context(), ledger.PostCommand{
+			TenantID: req.TenantID, IdempotencyKey: idemKey, Currency: req.Currency,
+			Legs: req.Legs, MetadataJSON: req.Metadata,
+		})
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeEntryOutcome(w, entry)
+	})
+
+	mux.HandleFunc("POST /v1/holds", func(w http.ResponseWriter, r *http.Request) {
+		var req holdReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		idemKey, ok := resolveIdempotencyKey(w, r, req.IdempotencyKey)
+		if !ok {
+			return
+		}
+		hold, err := eng.PlaceHold(r.Context(), ledger.HoldCommand{
+			TenantID: req.TenantID, HoldID: req.HoldID, IdempotencyKey: idemKey,
+			DebitAccountID: req.DebitAccountID, CreditAccountID: req.CreditAccountID,
+			Currency: req.Currency, AmountMinor: req.AmountMinor,
+			ExpiresAt: req.ExpiresAt, MetadataJSON: req.Metadata,
+		})
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		status := http.StatusCreated
+		if hold.Replayed {
+			status = http.StatusOK
+			w.Header().Set("X-Idempotent-Replay", "true")
+		} else {
+			w.Header().Set("X-Idempotent-Replay", "false")
+		}
+		writeJSON(w, status, hold)
+	})
+
+	mux.HandleFunc("POST /v1/holds/{id}/capture", func(w http.ResponseWriter, r *http.Request) {
+		var req captureReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		idemKey, ok := resolveIdempotencyKey(w, r, req.IdempotencyKey)
+		if !ok {
+			return
+		}
+		entry, err := eng.CaptureHold(r.Context(), ledger.CaptureCommand{
+			TenantID: req.TenantID, HoldID: r.PathValue("id"),
+			IdempotencyKey: idemKey, AmountMinor: req.AmountMinor, MetadataJSON: req.Metadata,
+		})
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeEntryOutcome(w, entry)
+	})
+
+	mux.HandleFunc("POST /v1/holds/{id}/void", func(w http.ResponseWriter, r *http.Request) {
+		var req voidReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		idemKey, ok := resolveIdempotencyKey(w, r, req.IdempotencyKey)
+		if !ok {
+			return
+		}
+		entry, err := eng.VoidHold(r.Context(), req.TenantID, r.PathValue("id"), idemKey)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeEntryOutcome(w, entry)
+	})
+
+	mux.HandleFunc("POST /v1/holds/sweep", func(w http.ResponseWriter, r *http.Request) {
+		var req sweepReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		asOf := req.AsOf
+		if asOf.IsZero() {
+			asOf = time.Now().UTC()
+		}
+		swept, err := eng.SweepExpiredHolds(r.Context(), asOf, req.Limit)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"swept": swept})
+	})
+
+	mux.HandleFunc("GET /v1/audit/verify", func(w http.ResponseWriter, r *http.Request) {
+		receipt, err := eng.VerifyIntegrity(r.Context(), resolveTenantQuery(r))
+		if errors.Is(err, ledger.ErrIntegrityViolation) {
+			writeJSON(w, http.StatusConflict, receipt)
+			return
+		}
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, receipt)
+	})
+
+	return mux
+}
