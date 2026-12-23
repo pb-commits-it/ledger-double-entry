@@ -32,6 +32,10 @@ func writeEntryOutcome(w http.ResponseWriter, entry ledger.JournalEntry) {
 }
 
 func NewHandler(eng ledger.Engine) http.Handler {
+	return NewHandlerWithOptions(eng, Options{})
+}
+
+func NewHandlerWithOptions(eng ledger.Engine, opts Options) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -151,11 +155,18 @@ func NewHandler(eng ledger.Engine) http.Handler {
 		if !decodeStrictJSON(w, r, &req) {
 			return
 		}
-		asOf := req.AsOf
-		if asOf.IsZero() {
-			asOf = time.Now().UTC()
+		tID, err := ledger.ValidateIdentifier(req.TenantID, "tenant_id")
+		if err != nil {
+			writeDomainError(w, err)
+			return
 		}
-		swept, err := eng.SweepExpiredHolds(r.Context(), asOf, req.Limit)
+		now := time.Now().UTC()
+		var swept int
+		if ts, ok := eng.(TenantSweeper); ok {
+			swept, err = ts.SweepTenantExpiredHolds(r.Context(), tID, now, req.Limit)
+		} else {
+			swept, err = eng.SweepExpiredHolds(r.Context(), now, req.Limit)
+		}
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -176,5 +187,10 @@ func NewHandler(eng ledger.Engine) http.Handler {
 		writeJSON(w, http.StatusOK, receipt)
 	})
 
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !enforceLoopbackAndCSRFGuards(w, r, opts) {
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }

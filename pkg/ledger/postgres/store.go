@@ -52,16 +52,13 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 	return s, nil
 }
 
+func (s *Store) NewWithPoolConfig(pool Pool) *Store { return NewWithPool(pool) }
+
 func NewWithPool(pool Pool) *Store {
-	return &Store{
-		pool:       pool,
-		isoLevel:   pgx.ReadCommitted,
-		maxRetries: 32,
-	}
+	return &Store{pool: pool, isoLevel: pgx.ReadCommitted, maxRetries: 32}
 }
 
 func (s *Store) Pool() Pool { return s.pool }
-
 func (s *Store) Close() {
 	if s.pool != nil {
 		s.pool.Close()
@@ -140,6 +137,10 @@ func (s *Store) PostTransfer(ctx context.Context, cmd ledger.PostCommand) (ledge
 		}
 		accts, err := lockAccountsForUpdatePG(ctx, tx, validCmd.TenantID, sortedIDs)
 		if err != nil {
+			return err
+		}
+		if existing, ok, err := checkIdempotentJournalPG(ctx, tx, validCmd.TenantID, validCmd.IdempotencyKey, reqHash); err != nil || ok {
+			result = existing
 			return err
 		}
 		for _, id := range sortedIDs {

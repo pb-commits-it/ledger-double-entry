@@ -2,7 +2,10 @@ openapi: 3.1.0
 info:
   title: ledger-double-entry HTTP API
   version: 1.0.0
-  description: Crash-safe double-entry accounting and two-phase pending-hold engine (int64 minor units only).
+  description: >
+    Crash-safe double-entry accounting and two-phase pending-hold engine (int64 minor units only).
+    Loopback mode enforces Host header allowlisting, blocks cross-origin Origin/Sec-Fetch-Site CSRF,
+    and requires Content-Type: application/json on POST endpoints.
   license:
     name: MIT
 servers:
@@ -25,6 +28,7 @@ paths:
         "201": { description: Account created }
         "400": { description: Invalid account parameters }
         "409": { description: Account ID already exists for tenant }
+        "415": { description: Content-Type must be application/json }
   /v1/accounts/{id}/balances:
     get:
       summary: Fetch atomic posted, pending, and available balances
@@ -51,8 +55,11 @@ paths:
       responses:
         "200": { description: Idempotent replay of previously committed entry }
         "201": { description: New immutable journal entry committed }
+        "400": { description: Missing Idempotency-Key header or non-integer amount_minor }
+        "403": { description: Cross-origin or non-loopback Host rejected }
         "409": { description: Idempotency-Key replayed with mutated payload }
         "413": { description: Request body exceeds 1 MiB limit }
+        "415": { description: Content-Type must be application/json }
         "422": { description: Unbalanced legs, currency mismatch, or insufficient available funds }
   /v1/holds:
     post:
@@ -109,6 +116,21 @@ paths:
         "200": { description: Idempotent replay }
         "201": { description: Hold voided }
         "409": { description: Hold no longer active or idempotency payload mismatch }
+  /v1/holds/sweep:
+    post:
+      summary: Sweep holds for a single tenant that have expired as of server wall-clock UTC time
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id]
+              properties:
+                tenant_id: { type: string }
+                limit: { type: integer, minimum: 1 }
+      responses:
+        "200": { description: Count of expired holds released }
   /v1/audit/verify:
     get:
       summary: Stream-verify monotonic SHA-256 hash chain and conservation invariants

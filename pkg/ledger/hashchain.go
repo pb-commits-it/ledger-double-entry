@@ -28,13 +28,14 @@ func CanonicalizeLegs(legs []Leg) []Leg {
 	return cp
 }
 
-// ComputeEntryHash computes SHA256(u64be(seq) || prev_hash[32] || tenant_id || idem_key ||
-// currency || i64be(committed_ns) || canonical_legs) with length-prefixed variable strings.
+// ComputeEntryHash commits seq, prev_hash[32], entry_id, entry_type, tenant_id, idem_key,
+// hold_id, currency, committed_ns, metadata_json, and canonical_legs with length prefixes.
 func ComputeEntryHash(
 	seq uint64,
 	prevHash [32]byte,
-	tenantID, idemKey, currency string,
+	entryID, entryType, tenantID, idemKey, holdID, currency string,
 	committedNs int64,
+	metadataJSON []byte,
 	legs []Leg,
 ) [32]byte {
 	h := sha256.New()
@@ -42,11 +43,15 @@ func ComputeEntryHash(
 	binary.BigEndian.PutUint64(buf8[:], seq)
 	_, _ = h.Write(buf8[:])
 	_, _ = h.Write(prevHash[:])
+	WriteLenPrefixedString(h, entryID)
+	WriteLenPrefixedString(h, entryType)
 	WriteLenPrefixedString(h, tenantID)
 	WriteLenPrefixedString(h, idemKey)
+	WriteLenPrefixedString(h, holdID)
 	WriteLenPrefixedString(h, currency)
 	binary.BigEndian.PutUint64(buf8[:], uint64(committedNs))
 	_, _ = h.Write(buf8[:])
+	WriteLenPrefixedBytes(h, metadataJSON)
 
 	canon := CanonicalizeLegs(legs)
 	var countBuf [4]byte
@@ -135,8 +140,9 @@ func (a *ChainAuditor) Receipt() AuditReceipt {
 
 func (a *ChainAuditor) FeedEntry(
 	seq uint64,
-	entryType, idemKey, currency string,
+	entryID, entryType, idemKey, holdID, currency string,
 	committedNs int64,
+	metadataJSON []byte,
 	prevHash, entryHash []byte,
 	legs []Leg,
 ) error {
@@ -185,7 +191,7 @@ func (a *ChainAuditor) FeedEntry(
 		return a.fail(seq, fmt.Sprintf("seq %d unknown entry_type %q", seq, entryType))
 	}
 
-	expected := ComputeEntryHash(seq, a.prevHash, a.tenantID, idemKey, currency, committedNs, legs)
+	expected := ComputeEntryHash(seq, a.prevHash, entryID, entryType, a.tenantID, idemKey, holdID, currency, committedNs, metadataJSON, legs)
 	if len(entryHash) != 32 || !bytes.Equal(entryHash, expected[:]) {
 		return a.fail(seq, fmt.Sprintf("entry_hash mismatch at seq %d", seq))
 	}

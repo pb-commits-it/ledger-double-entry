@@ -1,6 +1,7 @@
 package testpgsim
 
 import (
+	"database/sql"
 	"fmt"
 	"reflect"
 
@@ -29,12 +30,16 @@ func (r *simRow) Scan(dest ...any) error {
 }
 
 type simRows struct {
-	rows [][]any
-	idx  int
-	err  error
+	rows   [][]any
+	idx    int
+	closed bool
+	err    error
 }
 
-func (r *simRows) Close()                                       { r.idx = len(r.rows) }
+func (r *simRows) Close() {
+	r.idx = len(r.rows)
+	r.closed = true
+}
 func (r *simRows) Err() error                                   { return r.err }
 func (r *simRows) CommandTag() pgconn.CommandTag                { return pgconn.NewCommandTag("SELECT") }
 func (r *simRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
@@ -42,11 +47,16 @@ func (r *simRows) RawValues() [][]byte                          { return nil }
 func (r *simRows) Conn() *pgx.Conn                              { return nil }
 
 func (r *simRows) Next() bool {
-	if r.err != nil {
+	if r.err != nil || r.closed {
+		r.closed = true
 		return false
 	}
 	r.idx++
-	return r.idx <= len(r.rows)
+	if r.idx > len(r.rows) {
+		r.closed = true
+		return false
+	}
+	return true
 }
 
 func (r *simRows) Values() ([]any, error) {
@@ -71,6 +81,27 @@ func assignValue(dest any, src any) error {
 		*d = src.(string)
 	case *int64:
 		*d = src.(int64)
+	case *sql.NullString:
+		if src == nil {
+			*d = sql.NullString{}
+		} else {
+			*d = sql.NullString{String: src.(string), Valid: true}
+		}
+	case *sql.NullInt64:
+		if src == nil {
+			*d = sql.NullInt64{}
+		} else {
+			switch v := src.(type) {
+			case int64:
+				*d = sql.NullInt64{Int64: v, Valid: true}
+			case uint8:
+				*d = sql.NullInt64{Int64: int64(v), Valid: true}
+			case int:
+				*d = sql.NullInt64{Int64: int64(v), Valid: true}
+			default:
+				return fmt.Errorf("cannot scan %T into *sql.NullInt64", src)
+			}
+		}
 	case *int:
 		switch v := src.(type) {
 		case int:
@@ -113,34 +144,14 @@ func assignValue(dest any, src any) error {
 }
 
 func pgUniqueViolation(constraint string) error {
-	return &pgconn.PgError{
-		Severity:       "ERROR",
-		Code:           "23505",
-		Message:        "duplicate key value violates unique constraint",
-		ConstraintName: constraint,
-	}
+	return &pgconn.PgError{Severity: "ERROR", Code: "23505", Message: "duplicate key value violates unique constraint", ConstraintName: constraint}
 }
-
 func pgSerializationFailure() error {
-	return &pgconn.PgError{
-		Severity: "ERROR",
-		Code:     "40001",
-		Message:  "could not serialize access due to concurrent update",
-	}
+	return &pgconn.PgError{Severity: "ERROR", Code: "40001", Message: "could not serialize access due to concurrent update"}
 }
-
 func pgDeadlockDetected(msg string) error {
-	return &pgconn.PgError{
-		Severity: "ERROR",
-		Code:     "40P01",
-		Message:  msg,
-	}
+	return &pgconn.PgError{Severity: "ERROR", Code: "40P01", Message: msg}
 }
-
 func pgImmutableViolation(msg string) error {
-	return &pgconn.PgError{
-		Severity: "ERROR",
-		Code:     "23000",
-		Message:  msg,
-	}
+	return &pgconn.PgError{Severity: "ERROR", Code: "23000", Message: msg}
 }

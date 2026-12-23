@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
@@ -47,10 +48,13 @@ func isImmutableTriggerErr(err error) bool {
 	return strings.Contains(err.Error(), "append-only")
 }
 
+var memDBCounter atomic.Uint64
+
 func buildSQLiteDSN(dsn string) (string, bool) {
 	trimmed := strings.TrimSpace(dsn)
 	if trimmed == "" || trimmed == ":memory:" {
-		return ":memory:", true
+		id := memDBCounter.Add(1)
+		return fmt.Sprintf("file:ledger_mem_%d?mode=memory&cache=shared&_pragma=foreign_keys(1)&_pragma=busy_timeout(15000)&_txlock=immediate", id), true
 	}
 	sep := "?"
 	if strings.Contains(trimmed, "?") {

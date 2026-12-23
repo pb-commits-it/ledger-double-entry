@@ -1,11 +1,21 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
 )
+
+type Options struct {
+	AllowNonLoopback bool
+	AllowedOrigins   []string
+}
+
+type TenantSweeper interface {
+	SweepTenantExpiredHolds(ctx context.Context, tenantID string, asOf time.Time, limit int) (int, error)
+}
 
 type transferReq struct {
 	TenantID       string          `json:"tenant_id"`
@@ -40,6 +50,6 @@ type voidReq struct {
 }
 
 type sweepReq struct {
-	AsOf  time.Time `json:"as_of"`
-	Limit int       `json:"limit,omitempty"`
+	TenantID string `json:"tenant_id"`
+	Limit    int    `json:"limit,omitempty"`
 }

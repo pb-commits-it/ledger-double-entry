@@ -39,6 +39,10 @@ func (s *Store) CaptureHold(ctx context.Context, cmd ledger.CaptureCommand) (led
 		if err != nil {
 			return err
 		}
+		if existing, ok, err := checkIdempotentJournalPG(ctx, tx, validCmd.TenantID, validCmd.IdempotencyKey, reqHash); err != nil || ok {
+			result = existing
+			return err
+		}
 
 		// Level 2: Lock holds row and re-verify active status + expiry + capture ceiling.
 		hr, err := lockHoldForUpdatePG(ctx, tx, validCmd.TenantID, validCmd.HoldID)

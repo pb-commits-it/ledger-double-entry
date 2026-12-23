@@ -144,10 +144,17 @@ func TestVoidHoldAndDeterministicExpirySweep(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlaceHold h1: %v", err)
 	}
+
+	// B4 regression check: passing a far-future asOf (2099) must NOT prematurely sweep unexpired h1!
+	premature, err := eng.SweepExpiredHolds(ctx, t0.Add(48*time.Hour), 50)
+	if err != nil || premature != 0 {
+		t.Fatalf("expected 0 premature sweeps for future asOf, got swept=%d err=%v", premature, err)
+	}
+
 	if _, err := eng.PlaceHold(ctx, ledger.HoldCommand{
 		TenantID: "t_holds", HoldID: "hold_exp_1", IdempotencyKey: "idem_exp_1",
 		DebitAccountID: "acct_cardholder", CreditAccountID: "acct_merchant",
-		Currency: "USD", AmountMinor: 2_500, ExpiresAt: t0.Add(5 * time.Minute),
+		Currency: "USD", AmountMinor: 2_500, ExpiresAt: time.Now().UTC().Add(20 * time.Millisecond),
 	}); err != nil {
 		t.Fatalf("PlaceHold h2: %v", err)
 	}
@@ -157,11 +164,12 @@ func TestVoidHoldAndDeterministicExpirySweep(t *testing.T) {
 		t.Fatalf("VoidHold got %+v, err=%v", voidEntry, err)
 	}
 
-	swept, err := eng.SweepExpiredHolds(ctx, t0.Add(6*time.Minute), 50)
+	time.Sleep(30 * time.Millisecond)
+	swept, err := eng.SweepExpiredHolds(ctx, time.Now().UTC(), 50)
 	if err != nil || swept != 1 {
 		t.Fatalf("expected 1 swept hold, got swept=%d err=%v", swept, err)
 	}
-	swept2, err := eng.SweepExpiredHolds(ctx, t0.Add(6*time.Minute), 50)
+	swept2, err := eng.SweepExpiredHolds(ctx, time.Now().UTC(), 50)
 	if err != nil || swept2 != 0 {
 		t.Fatalf("expected 0 swept on repeat, got swept=%d err=%v", swept2, err)
 	}

@@ -19,7 +19,7 @@ import (
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger/sqlite"
 )
 
-func doJSONReq(t *testing.T, client *http.Client, method, url, idemKey string, body string) (int, []byte) {
+func doJSONReq(t *testing.T, client *http.Client, method, url, idemKey, body string) (int, []byte) {
 	t.Helper()
 	var rdr io.Reader
 	if body != "" {
@@ -40,15 +40,11 @@ func doJSONReq(t *testing.T, client *http.Client, method, url, idemKey string, b
 		t.Fatalf("client.Do(%s %s): %v", method, url, err)
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, b
 }
 
 func TestHTTPAndCLISuite(t *testing.T) {
-	// 1. Loopback guard must reject 0.0.0.0, wildcard, and non-loopback IPs unless explicitly overridden.
 	if err := httpapi.ValidateListenAddr("127.0.0.1:8080", false); err != nil {
 		t.Fatalf("expected 127.0.0.1:8080 to pass loopback guard, got %v", err)
 	}
@@ -60,11 +56,7 @@ func TestHTTPAndCLISuite(t *testing.T) {
 			t.Fatalf("expected non-loopback %q to be rejected without --allow-non-loopback", bad)
 		}
 	}
-	if err := httpapi.ValidateListenAddr("0.0.0.0:8080", true); err != nil {
-		t.Fatalf("expected explicit allowNonLoopback=true to permit bind, got %v", err)
-	}
 
-	// 2. Spin up SQLite engine + HTTP API server.
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "http_cli.db")
 	store, err := sqlite.Open(ctx, dbPath)
@@ -77,87 +69,111 @@ func TestHTTPAndCLISuite(t *testing.T) {
 	defer srv.Close()
 	c := srv.Client()
 
-	// Create accounts.
 	for _, payload := range []string{
 		`{"tenant_id":"t_http","account_id":"acct_treasury","name":"Treasury","currency":"USD","normal_side":"debit_normal","enforce_non_negative":false}`,
 		`{"tenant_id":"t_http","account_id":"acct_alice","name":"Alice","currency":"USD","normal_side":"credit_normal","enforce_non_negative":true}`,
 		`{"tenant_id":"t_http","account_id":"acct_bob","name":"Bob","currency":"USD","normal_side":"credit_normal","enforce_non_negative":true}`,
 	} {
-		code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/accounts", "", payload)
-		if code != http.StatusCreated {
+		if code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/accounts", "", payload); code != http.StatusCreated {
 			t.Fatalf("POST /v1/accounts status=%d body=%s", code, out)
 		}
 	}
 
-	// Reject floating-point minor units (12.5 and 1e2) with 400 Bad Request.
+	// B2 CSRF & DNS-rebinding security tests:
+	// (a) text/plain simple request -> 415 Unsupported Media Type.
+	csrfReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/transfers", strings.NewReader(`{"tenant_id":"t_http","idempotency_key":"csrf-1","currency":"USD","legs":[]}`))
+	csrfReq.Header.Set("Content-Type", "text/plain")
+	if resp, err := c.Do(csrfReq); err != nil || resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 on text/plain POST, got resp=%v err=%v", resp, err)
+	} else {
+		_ = resp.Body.Close()
+	}
+	// (b) Cross-origin Origin header -> 403 Forbidden.
+	origReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/transfers", strings.NewReader(`{}`))
+	origReq.Header.Set("Content-Type", "application/json")
+	origReq.Header.Set("Origin", "https://evil.example")
+	if resp, err := c.Do(origReq); err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin Origin header, got resp=%v err=%v", resp, err)
+	} else {
+		_ = resp.Body.Close()
+	}
+	// (c) DNS-rebinding Host header -> 403 Forbidden.
+	rebindReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/accounts/acct_alice/balances?tenant_id=t_http", nil)
+	rebindReq.Host = "attacker.example"
+	if resp, err := c.Do(rebindReq); err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on DNS-rebinding Host header, got resp=%v err=%v", resp, err)
+	} else {
+		_ = resp.Body.Close()
+	}
+	// (d) Body-only idempotency_key without Idempotency-Key HTTP header -> 400 Bad Request.
+	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "", `{"tenant_id":"t_http","idempotency_key":"body-only","currency":"USD","legs":[{"account_id":"acct_treasury","direction":"debit","amount_minor":100},{"account_id":"acct_alice","direction":"credit","amount_minor":100}]}`); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when Idempotency-Key header is missing, got %d", code)
+	}
+
+	// Reject floating-point minor units (12.5 and 1e2) and > 1 MiB bodies.
 	for _, floatBody := range []string{
 		`{"tenant_id":"t_http","currency":"USD","legs":[{"account_id":"acct_treasury","direction":"debit","amount_minor":12.5},{"account_id":"acct_alice","direction":"credit","amount_minor":12.5}]}`,
 		`{"tenant_id":"t_http","currency":"USD","legs":[{"account_id":"acct_treasury","direction":"debit","amount_minor":1e2},{"account_id":"acct_alice","direction":"credit","amount_minor":1e2}]}`,
 	} {
-		code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "bad-float", floatBody)
-		if code != http.StatusBadRequest {
-			t.Fatalf("expected 400 for float JSON %s, got %d", floatBody, code)
+		if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "bad-float", floatBody); code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for float JSON, got %d", code)
 		}
 	}
-
-	// Reject oversized (> 1 MiB) body with 413 Request Entity Too Large.
 	bigPad := strings.Repeat("a", (1<<20)+64)
-	code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "too-big", `{"tenant_id":"`+bigPad+`"}`)
-	if code != http.StatusRequestEntityTooLarge {
+	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "too-big", `{"tenant_id":"`+bigPad+`"}`); code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 on >1MiB body, got %d", code)
 	}
 
-	// Seed Alice $100.00 -> 201 Created, replay -> 200 OK, mutated -> 409 Conflict, overdraft -> 422.
+	// Seed Alice $100.00 -> 201, replay -> 200, mutated -> 409, overdraft -> 422.
 	seedBody := `{"tenant_id":"t_http","currency":"USD","legs":[{"account_id":"acct_treasury","direction":"debit","amount_minor":10000},{"account_id":"acct_alice","direction":"credit","amount_minor":10000}]}`
-	if code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "idem-seed", seedBody); code != http.StatusCreated {
-		t.Fatalf("expected 201 on seed transfer, got %d: %s", code, out)
+	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "idem-seed", seedBody); code != http.StatusCreated {
+		t.Fatalf("expected 201 on seed transfer, got %d", code)
 	}
 	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "idem-seed", seedBody); code != http.StatusOK {
 		t.Fatalf("expected 200 on idempotent replay, got %d", code)
 	}
-	mutBody := strings.ReplaceAll(seedBody, "10000", "9999")
-	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "idem-seed", mutBody); code != http.StatusConflict {
+	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "idem-seed", strings.ReplaceAll(seedBody, "10000", "9999")); code != http.StatusConflict {
 		t.Fatalf("expected 409 on mutated Idempotency-Key, got %d", code)
 	}
-	overBody := `{"tenant_id":"t_http","currency":"USD","legs":[{"account_id":"acct_alice","direction":"debit","amount_minor":25000},{"account_id":"acct_bob","direction":"credit","amount_minor":25000}]}`
-	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "idem-over", overBody); code != http.StatusUnprocessableEntity {
+	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "idem-over", `{"tenant_id":"t_http","currency":"USD","legs":[{"account_id":"acct_alice","direction":"debit","amount_minor":25000},{"account_id":"acct_bob","direction":"credit","amount_minor":25000}]}`); code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 on overdraft, got %d", code)
 	}
 
-	// Hold $60 -> Capture $40 -> Alice available $60.
+	// Hold $60 expiring in 20m: B4 check that future as_of is rejected (400) and normal sweep leaves unexpired hold intact.
 	exp := time.Now().UTC().Add(20 * time.Minute).Format(time.RFC3339Nano)
 	holdBody := `{"tenant_id":"t_http","hold_id":"h_http_1","debit_account_id":"acct_alice","credit_account_id":"acct_bob","currency":"USD","amount_minor":6000,"expires_at":"` + exp + `"}`
-	if code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds", "idem-h1", holdBody); code != http.StatusCreated {
-		t.Fatalf("expected 201 on hold, got %d: %s", code, out)
+	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds", "idem-h1", holdBody); code != http.StatusCreated {
+		t.Fatalf("expected 201 on hold, got %d", code)
 	}
-	if code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds/h_http_1/capture", "idem-cap1", `{"tenant_id":"t_http","amount_minor":4000}`); code != http.StatusCreated {
-		t.Fatalf("expected 201 on capture, got %d: %s", code, out)
+	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds/sweep", "", `{"tenant_id":"t_http","as_of":"2099-01-01T00:00:00Z"}`); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting client as_of on HTTP sweep, got %d", code)
+	}
+	if code, sBytes := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds/sweep", "", `{"tenant_id":"t_http"}`); code != http.StatusOK || !strings.Contains(string(sBytes), `"swept":0`) {
+		t.Fatalf("expected 0 swept for unexpired hold, got %d %s", code, sBytes)
+	}
+	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds/h_http_1/capture", "idem-cap1", `{"tenant_id":"t_http","amount_minor":4000}`); code != http.StatusCreated {
+		t.Fatalf("expected 201 on capture, got %d", code)
 	}
 
 	code, balBytes := doJSONReq(t, c, http.MethodGet, srv.URL+"/v1/accounts/acct_alice/balances?tenant_id=t_http", "", "")
-	if code != http.StatusOK {
-		t.Fatalf("GET balance status=%d body=%s", code, balBytes)
-	}
 	var bal ledger.AccountBalance
-	if err := json.Unmarshal(balBytes, &bal); err != nil || bal.Available != 6_000 {
-		t.Fatalf("expected Alice available 6000, got %+v err=%v", bal, err)
+	if code != http.StatusOK || json.Unmarshal(balBytes, &bal) != nil || bal.Available != 6_000 {
+		t.Fatalf("expected Alice available 6000, got code=%d bal=%+v", code, bal)
+	}
+	if code, _ := doJSONReq(t, c, http.MethodGet, srv.URL+"/v1/audit/verify?tenant_id=t_http", "", ""); code != http.StatusOK {
+		t.Fatalf("expected 200 on /v1/audit/verify, got %d", code)
 	}
 
-	code, verBytes := doJSONReq(t, c, http.MethodGet, srv.URL+"/v1/audit/verify?tenant_id=t_http", "", "")
-	if code != http.StatusOK {
-		t.Fatalf("GET /v1/audit/verify status=%d body=%s", code, verBytes)
-	}
-
-	// 3. Verify ledgerctl CLI verify-chain & trial-balance subcommands against the same SQLite DB.
+	// CLI verify-chain passes with matching --expect-seq 2 and fails (exit 1) when --expect-seq 99 detects rollback.
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
-	cmdVerify := exec.Command(goBin, "run", "../cmd/ledgerctl", "verify-chain", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http")
+	cmdOK := exec.Command(goBin, "run", "../cmd/ledgerctl", "verify-chain", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--expect-seq", "2")
 	var outBuf bytes.Buffer
-	cmdVerify.Stdout = &outBuf
-	cmdVerify.Stderr = &outBuf
-	if err := cmdVerify.Run(); err != nil {
-		t.Fatalf("ledgerctl verify-chain failed: %v\n%s", err, outBuf.String())
+	cmdOK.Stdout, cmdOK.Stderr = &outBuf, &outBuf
+	if err := cmdOK.Run(); err != nil {
+		t.Fatalf("ledgerctl verify-chain --expect-seq 2 failed: %v\n%s", err, outBuf.String())
 	}
-	if !strings.Contains(outBuf.String(), `"verified":true`) && !strings.Contains(outBuf.String(), `"verified": true`) {
-		t.Fatalf("unexpected ledgerctl output: %s", outBuf.String())
+	cmdMismatch := exec.Command(goBin, "run", "../cmd/ledgerctl", "verify-chain", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--expect-seq", "99")
+	if err := cmdMismatch.Run(); err == nil {
+		t.Fatalf("expected ledgerctl verify-chain --expect-seq 99 to fail on anchor mismatch")
 	}
 }

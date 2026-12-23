@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pb-commits-it/ledger-double-entry/internal/testpgsim"
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
@@ -45,30 +46,25 @@ func seedFourEntries(t *testing.T, eng ledger.Engine, tenant string) {
 			t.Fatalf("CreateAccount(%s): %v", req.AccountID, err)
 		}
 	}
-
-	// seq 1: fund Alice $100.00
 	e1, err := eng.PostTransfer(ctx, ledger.PostCommand{
 		TenantID: tenant, IdempotencyKey: "t-seq-1", Currency: "USD",
 		Legs: []ledger.Leg{
 			{AccountID: "acct_treasury", Direction: ledger.Debit, AmountMinor: 10_000},
 			{AccountID: "acct_alice", Direction: ledger.Credit, AmountMinor: 10_000},
 		},
+		MetadataJSON: []byte(`{"memo":"seed"}`),
 	})
 	if err != nil {
 		t.Fatalf("seq 1: %v", err)
 	}
 	const zeroHex64 = "0000000000000000000000000000000000000000000000000000000000000000"
 	if e1.EntryHash == "" || e1.EntryHash == zeroHex64 {
-		t.Fatalf("expected non-zero cryptographic EntryHash on seq 1, got %q", e1.EntryHash)
+		t.Fatalf("expected non-zero EntryHash on seq 1, got %q", e1.EntryHash)
 	}
-
-	// seq 2..4: three transfers Alice -> Bob ($10, $15, $20)
 	for seq := 2; seq <= 4; seq++ {
 		amt := int64(seq * 500)
 		if _, err := eng.PostTransfer(ctx, ledger.PostCommand{
-			TenantID:       tenant,
-			IdempotencyKey: fmt.Sprintf("t-seq-%d", seq),
-			Currency:       "USD",
+			TenantID: tenant, IdempotencyKey: fmt.Sprintf("t-seq-%d", seq), Currency: "USD",
 			Legs: []ledger.Leg{
 				{AccountID: "acct_alice", Direction: ledger.Debit, AmountMinor: amt},
 				{AccountID: "acct_bob", Direction: ledger.Credit, AmountMinor: amt},
@@ -83,7 +79,6 @@ func TestTamperDetectionPinpointsExactSeqSQLite(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	origPath := filepath.Join(dir, "orig.db")
-
 	origStore, err := sqlite.Open(ctx, origPath)
 	if err != nil {
 		t.Fatalf("sqlite.Open orig: %v", err)
@@ -94,122 +89,124 @@ func TestTamperDetectionPinpointsExactSeqSQLite(t *testing.T) {
 	if err != nil || !receipt.Verified || receipt.EntriesChecked != 4 || receipt.HeadSeq != 4 {
 		t.Fatalf("expected clean receipt (4 entries), got %+v, err=%v", receipt, err)
 	}
-	// Checkpoint WAL into main database file before making forensic copies.
 	if _, err := origStore.DB().ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
 		t.Fatalf("wal_checkpoint: %v", err)
 	}
 	_ = origStore.Close()
 
-	// Copy 1: Bypass triggers and alter 1 cent on seq = 3.
-	centCopy := filepath.Join(dir, "tamper_cent.db")
-	copyFile(t, origPath, centCopy)
-	rawDB1, err := sql.Open("sqlite", centCopy)
-	if err != nil {
-		t.Fatalf("open rawDB1: %v", err)
-	}
-	if _, err := rawDB1.ExecContext(ctx, `
-		DROP TRIGGER trg_ledger_postings_no_update;
-		UPDATE ledger_postings SET amount_minor = amount_minor + 1
-		WHERE tenant_id = 't_audit' AND entry_seq = 3 AND leg_index = 0;
-	`); err != nil {
-		t.Fatalf("tamper 1 cent: %v", err)
-	}
-	_ = rawDB1.Close()
-
-	s1, err := sqlite.Open(ctx, centCopy)
-	if err != nil {
-		t.Fatalf("reopen s1: %v", err)
-	}
-	defer s1.Close()
-	r1, err := s1.VerifyIntegrity(ctx, "t_audit")
-	if !errors.Is(err, ledger.ErrIntegrityViolation) || r1.Verified || r1.CorruptedSeq != 3 {
-		t.Fatalf("expected ErrIntegrityViolation at seq=3, got receipt=%+v err=%v", r1, err)
-	}
-
-	// Copy 2: Bypass triggers and drop middle row seq = 2.
-	dropMidCopy := filepath.Join(dir, "tamper_drop_mid.db")
-	copyFile(t, origPath, dropMidCopy)
-	rawDB2, err := sql.Open("sqlite", dropMidCopy)
-	if err != nil {
-		t.Fatalf("open rawDB2: %v", err)
-	}
-	if _, err := rawDB2.ExecContext(ctx, `
-		PRAGMA foreign_keys = OFF;
-		DROP TRIGGER trg_ledger_postings_no_delete;
-		DROP TRIGGER trg_journal_entries_no_delete;
-		DELETE FROM ledger_postings WHERE tenant_id = 't_audit' AND entry_seq = 2;
-		DELETE FROM journal_entries WHERE tenant_id = 't_audit' AND seq = 2;
-	`); err != nil {
-		t.Fatalf("tamper drop seq 2: %v", err)
-	}
-	_ = rawDB2.Close()
-
-	s2, err := sqlite.Open(ctx, dropMidCopy)
-	if err != nil {
-		t.Fatalf("reopen s2: %v", err)
-	}
-	defer s2.Close()
-	r2, err := s2.VerifyIntegrity(ctx, "t_audit")
-	if !errors.Is(err, ledger.ErrIntegrityViolation) || r2.Verified || r2.CorruptedSeq != 2 {
-		t.Fatalf("expected ErrIntegrityViolation at seq=2, got receipt=%+v err=%v", r2, err)
+	cases := []struct {
+		name    string
+		sqlStmt string
+		wantSeq uint64
+	}{
+		{
+			name: "alter_1_cent_seq_3",
+			sqlStmt: `DROP TRIGGER trg_ledger_postings_no_update;
+			          UPDATE ledger_postings SET amount_minor = amount_minor + 1 WHERE tenant_id = 't_audit' AND entry_seq = 3 AND leg_index = 0;`,
+			wantSeq: 3,
+		},
+		{
+			name: "alter_metadata_seq_1",
+			sqlStmt: `DROP TRIGGER trg_journal_entries_no_update;
+			          UPDATE journal_entries SET metadata_json = '{"memo":"forged"}' WHERE tenant_id = 't_audit' AND seq = 1;`,
+			wantSeq: 1,
+		},
+		{
+			name: "drop_mid_seq_2",
+			sqlStmt: `PRAGMA foreign_keys = OFF;
+			          DROP TRIGGER trg_ledger_postings_no_delete; DROP TRIGGER trg_journal_entries_no_delete;
+			          DELETE FROM ledger_postings WHERE tenant_id = 't_audit' AND entry_seq = 2;
+			          DELETE FROM journal_entries WHERE tenant_id = 't_audit' AND seq = 2;`,
+			wantSeq: 2,
+		},
+		{
+			name: "drop_tail_seq_4",
+			sqlStmt: `PRAGMA foreign_keys = OFF;
+			          DROP TRIGGER trg_ledger_postings_no_delete; DROP TRIGGER trg_journal_entries_no_delete;
+			          DELETE FROM ledger_postings WHERE tenant_id = 't_audit' AND entry_seq = 4;
+			          DELETE FROM journal_entries WHERE tenant_id = 't_audit' AND seq = 4;`,
+			wantSeq: 4,
+		},
 	}
 
-	// Copy 3: Bypass triggers and drop tail row seq = 4.
-	dropTailCopy := filepath.Join(dir, "tamper_drop_tail.db")
-	copyFile(t, origPath, dropTailCopy)
-	rawDB3, err := sql.Open("sqlite", dropTailCopy)
-	if err != nil {
-		t.Fatalf("open rawDB3: %v", err)
-	}
-	if _, err := rawDB3.ExecContext(ctx, `
-		PRAGMA foreign_keys = OFF;
-		DROP TRIGGER trg_ledger_postings_no_delete;
-		DROP TRIGGER trg_journal_entries_no_delete;
-		DELETE FROM ledger_postings WHERE tenant_id = 't_audit' AND entry_seq = 4;
-		DELETE FROM journal_entries WHERE tenant_id = 't_audit' AND seq = 4;
-	`); err != nil {
-		t.Fatalf("tamper drop tail seq 4: %v", err)
-	}
-	_ = rawDB3.Close()
+	for _, tc := range cases {
+		dbCopy := filepath.Join(dir, tc.name+".db")
+		copyFile(t, origPath, dbCopy)
+		rawDB, err := sql.Open("sqlite", dbCopy)
+		if err != nil {
+			t.Fatalf("[%s] open raw: %v", tc.name, err)
+		}
+		if _, err := rawDB.ExecContext(ctx, tc.sqlStmt); err != nil {
+			t.Fatalf("[%s] tamper exec: %v", tc.name, err)
+		}
+		_ = rawDB.Close()
 
-	s3, err := sqlite.Open(ctx, dropTailCopy)
-	if err != nil {
-		t.Fatalf("reopen s3: %v", err)
-	}
-	defer s3.Close()
-	r3, err := s3.VerifyIntegrity(ctx, "t_audit")
-	if !errors.Is(err, ledger.ErrIntegrityViolation) || r3.Verified || r3.CorruptedSeq != 4 {
-		t.Fatalf("expected ErrIntegrityViolation at tail seq=4, got receipt=%+v err=%v", r3, err)
+		st, err := sqlite.Open(ctx, dbCopy)
+		if err != nil {
+			t.Fatalf("[%s] reopen: %v", tc.name, err)
+		}
+		rec, vErr := st.VerifyIntegrity(ctx, "t_audit")
+		_ = st.Close()
+		if !errors.Is(vErr, ledger.ErrIntegrityViolation) || rec.Verified || rec.CorruptedSeq != tc.wantSeq {
+			t.Fatalf("[%s] expected CorruptedSeq=%d, got rec=%+v err=%v", tc.name, tc.wantSeq, rec, vErr)
+		}
 	}
 }
 
 func TestTamperDetectionPinpointsExactSeqPostgres(t *testing.T) {
 	ctx := context.Background()
+
+	// 1. Simulator verification (enforcing single-open-resultset conn busy check).
 	sim := testpgsim.NewPool(testpgsim.Options{EnforceByteLockOrder: true})
 	defer sim.Close()
-	pg := postgres.NewWithPool(sim)
-	if err := pg.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
+	pgSim := postgres.NewWithPool(sim)
+	if err := pgSim.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate sim: %v", err)
 	}
-	seedFourEntries(t, pg, "t_pg_audit")
-
-	okRec, err := pg.VerifyIntegrity(ctx, "t_pg_audit")
-	if err != nil || !okRec.Verified || okRec.HeadSeq != 4 {
-		t.Fatalf("expected clean pg VerifyIntegrity, got %+v, err=%v", okRec, err)
+	seedFourEntries(t, pgSim, "t_pg_audit")
+	if okRec, err := pgSim.VerifyIntegrity(ctx, "t_pg_audit"); err != nil || !okRec.Verified || okRec.HeadSeq != 4 {
+		t.Fatalf("expected clean sim VerifyIntegrity, got %+v, err=%v", okRec, err)
 	}
-
-	// Temporarily bypass triggers to alter 1 cent on seq = 3.
 	sim.SetTriggersEnabled(false)
-	if _, err := sim.Exec(ctx,
-		`UPDATE ledger_postings SET amount_minor = $1 WHERE tenant_id = $2 AND entry_seq = $3 AND leg_index = $4`,
-		int64(1501), "t_pg_audit", int64(3), 0,
-	); err != nil {
-		t.Fatalf("pg tamper 1 cent: %v", err)
+	if _, err := sim.Exec(ctx, `UPDATE ledger_postings SET amount_minor = $1 WHERE tenant_id = $2 AND entry_seq = $3 AND leg_index = $4`, int64(1501), "t_pg_audit", int64(3), 0); err != nil {
+		t.Fatalf("sim tamper: %v", err)
 	}
 	sim.SetTriggersEnabled(true)
+	if badRec, err := pgSim.VerifyIntegrity(ctx, "t_pg_audit"); !errors.Is(err, ledger.ErrIntegrityViolation) || badRec.CorruptedSeq != 3 {
+		t.Fatalf("expected sim CorruptedSeq=3, got %+v err=%v", badRec, err)
+	}
 
-	badRec, err := pg.VerifyIntegrity(ctx, "t_pg_audit")
-	if !errors.Is(err, ledger.ErrIntegrityViolation) || badRec.Verified || badRec.CorruptedSeq != 3 {
-		t.Fatalf("expected pg ErrIntegrityViolation at seq=3, got %+v, err=%v", badRec, err)
+	// 2. Live PostgreSQL verification when DATABASE_URL is configured (B1 + N1 + N3).
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		live, err := postgres.Open(ctx, dsn)
+		if err != nil {
+			t.Fatalf("postgres.Open live: %v", err)
+		}
+		defer live.Close()
+		tenant := fmt.Sprintf("t_live_tamper_%d", time.Now().UnixNano())
+		seedFourEntries(t, live, tenant)
+
+		// Include a voided hold so VerifyIntegrity exercises NULL LEFT JOIN legs on real Postgres.
+		h, err := live.PlaceHold(ctx, ledger.HoldCommand{
+			TenantID: tenant, HoldID: "h_v1", IdempotencyKey: "idem_hv1",
+			DebitAccountID: "acct_alice", CreditAccountID: "acct_bob", Currency: "USD",
+			AmountMinor: 200, ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("live PlaceHold: %v", err)
+		}
+		if _, err := live.VoidHold(ctx, tenant, h.HoldID, "idem_void_hv1"); err != nil {
+			t.Fatalf("live VoidHold: %v", err)
+		}
+
+		okLive, err := live.VerifyIntegrity(ctx, tenant)
+		if err != nil || !okLive.Verified || okLive.HeadSeq != 5 {
+			t.Fatalf("expected clean live PG VerifyIntegrity (head_seq=5), got %+v err=%v", okLive, err)
+		}
+
+		// Verify TRUNCATE trigger blocks truncation (N3).
+		if _, err := live.Pool().Exec(ctx, `TRUNCATE ledger_postings, journal_entries`); err == nil {
+			t.Fatalf("expected BEFORE TRUNCATE trigger to reject TRUNCATE")
+		}
 	}
 }

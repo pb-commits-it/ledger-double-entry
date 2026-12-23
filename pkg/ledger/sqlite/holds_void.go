@@ -99,23 +99,55 @@ func (s *Store) VoidHold(ctx context.Context, tenantID, holdID, idemKey string) 
 	return result, err
 }
 
+func clampSweepAsOfSQLite(asOf time.Time) int64 {
+	now := time.Now().UTC()
+	if asOf.IsZero() || asOf.After(now) {
+		return now.UnixNano()
+	}
+	return asOf.UTC().UnixNano()
+}
+
 func (s *Store) SweepExpiredHolds(ctx context.Context, asOf time.Time, limit int) (int, error) {
+	return s.sweepExpiredSQLite(ctx, "", asOf, limit)
+}
+
+func (s *Store) SweepTenantExpiredHolds(ctx context.Context, tenantID string, asOf time.Time, limit int) (int, error) {
+	tID, err := ledger.ValidateIdentifier(tenantID, "tenant_id")
+	if err != nil {
+		return 0, err
+	}
+	return s.sweepExpiredSQLite(ctx, tID, asOf, limit)
+}
+
+func (s *Store) sweepExpiredSQLite(ctx context.Context, filterTenant string, asOf time.Time, limit int) (int, error) {
 	if limit <= 0 {
 		limit = 1000
 	}
-	asOfNs := asOf.UTC().UnixNano()
+	asOfNs := clampSweepAsOfSQLite(asOf)
 
 	type candidate struct {
 		tenantID string
 		holdID   string
 	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT tenant_id, hold_id FROM holds
-		 WHERE status = ? AND expires_ns <= ?
-		 ORDER BY expires_ns ASC, tenant_id ASC, hold_id ASC
-		 LIMIT ?`,
-		ledger.HoldStatusActive, asOfNs, limit,
+	var (
+		rows *sql.Rows
+		err  error
 	)
+	if filterTenant != "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT tenant_id, hold_id FROM holds
+			 WHERE status = ? AND tenant_id = ? AND expires_ns <= ?
+			 ORDER BY expires_ns ASC, tenant_id ASC, hold_id ASC LIMIT ?`,
+			ledger.HoldStatusActive, filterTenant, asOfNs, limit,
+		)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT tenant_id, hold_id FROM holds
+			 WHERE status = ? AND expires_ns <= ?
+			 ORDER BY expires_ns ASC, tenant_id ASC, hold_id ASC LIMIT ?`,
+			ledger.HoldStatusActive, asOfNs, limit,
+		)
+	}
 	if err != nil {
 		return 0, err
 	}

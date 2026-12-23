@@ -104,8 +104,18 @@ CREATE TRIGGER trg_journal_entries_immutable
 BEFORE UPDATE OR DELETE ON journal_entries
 FOR EACH ROW EXECUTE FUNCTION ledger_prevent_mutation();
 
+DROP TRIGGER IF EXISTS trg_journal_entries_no_truncate ON journal_entries;
+CREATE TRIGGER trg_journal_entries_no_truncate
+BEFORE TRUNCATE ON journal_entries
+FOR EACH STATEMENT EXECUTE FUNCTION ledger_prevent_mutation();
+
 DROP TRIGGER IF EXISTS trg_ledger_postings_immutable ON ledger_postings;
 CREATE TRIGGER trg_ledger_postings_immutable
 BEFORE UPDATE OR DELETE ON ledger_postings
 FOR EACH ROW EXECUTE FUNCTION ledger_prevent_mutation();
+
+DROP TRIGGER IF EXISTS trg_ledger_postings_no_truncate ON ledger_postings;
+CREATE TRIGGER trg_ledger_postings_no_truncate
+BEFORE TRUNCATE ON ledger_postings
+FOR EACH STATEMENT EXECUTE FUNCTION ledger_prevent_mutation();
 `

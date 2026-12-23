@@ -96,9 +96,8 @@ func executeWindowedChaos(ctx context.Context, cfg Config, cs *chaosState, sup *
 	}
 	elapsedMs := max(time.Since(startAll).Milliseconds(), 1)
 
-	time.Sleep(35 * time.Millisecond)
-	sweepAsOf := time.Now().UTC().Add(5 * time.Second).Format(time.RFC3339Nano)
-	sCode, _, sOut, err := cs.postWithRetry(ctx, "/v1/holds/sweep", "", []byte(fmt.Sprintf(`{"as_of":%q,"limit":100000}`, sweepAsOf)))
+	time.Sleep(40 * time.Millisecond)
+	sCode, _, sOut, err := cs.postJSON(ctx, "/v1/holds/sweep", "", []byte(fmt.Sprintf(`{"tenant_id":%q,"limit":100000}`, cs.tenant)), false)
 	if err != nil || sCode != http.StatusOK {
 		return Report{}, fmt.Errorf("final hold sweep failed status=%d err=%v body=%s", sCode, err, sOut)
 	}
@@ -174,6 +173,7 @@ func verifyPostChaosInvariants(
 		TransfersPosted:     cs.transfersPosted.Load(), PartialCaptures: cs.partialCaptures.Load(),
 		HoldsVoided: cs.holdsVoided.Load(), ExpiredHoldsSwept: sweptCount,
 		OverdraftRejections: cs.overdraftRejections.Load(), IdempotentReplays: cs.idempotentReplays.Load(),
+		ScheduledReplays: cs.scheduledReplays.Load(), CrashRecoveryReplays: cs.crashRecoveryReplays.Load(),
 		NetworkRetries: cs.networkRetries.Load(), OverdraftsLeaked: overdrafts,
 		DuplicatePostings: duplicates, BrokenHashes: brokenHashes,
 		LeakedPendingMinor: leakedPending, ConservationDriftMinor: drift,

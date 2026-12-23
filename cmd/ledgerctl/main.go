@@ -64,6 +64,8 @@ func runVerifyOrTrial(sub string, args []string) int {
 	driver := fs.String("driver", "sqlite", "sqlite | postgres")
 	dsn := fs.String("dsn", "", "SQLite path or Postgres DSN")
 	tenant := fs.String("tenant", "default", "Tenant ID to verify")
+	expectSeq := fs.Uint64("expect-seq", 0, "Optional external anchor: expected head_seq")
+	expectHash := fs.String("expect-hash", "", "Optional external anchor: expected 64-hex head_hash")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -76,6 +78,16 @@ func runVerifyOrTrial(sub string, args []string) int {
 	defer closeFn()
 
 	receipt, vErr := eng.VerifyIntegrity(ctx, *tenant)
+	if vErr == nil && (*expectSeq > 0 && receipt.HeadSeq != *expectSeq) {
+		receipt.Verified = false
+		receipt.ViolationReason = fmt.Sprintf("external anchor seq mismatch: got %d, expected %d", receipt.HeadSeq, *expectSeq)
+		vErr = ledger.ErrIntegrityViolation
+	}
+	if vErr == nil && (*expectHash != "" && !strings.EqualFold(receipt.HeadHash, strings.TrimSpace(*expectHash))) {
+		receipt.Verified = false
+		receipt.ViolationReason = fmt.Sprintf("external anchor hash mismatch: got %s, expected %s", receipt.HeadHash, *expectHash)
+		vErr = ledger.ErrIntegrityViolation
+	}
 	enc := json.NewEncoder(os.Stdout)
 	if sub == "trial-balance" {
 		_ = enc.Encode(map[string]any{

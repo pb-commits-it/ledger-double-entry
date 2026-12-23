@@ -65,7 +65,7 @@ func appendJournalEntrySQLite(
 
 	var prevArr [32]byte
 	copy(prevArr[:], prevHashBytes)
-	entryHash := computeStoredEntryHash(nextSeq, prevArr, tenantID, idemKey, currency, nowNs, legs)
+	entryHash := ledger.ComputeEntryHash(nextSeq, prevArr, entryID, entryType, tenantID, idemKey, holdID, currency, nowNs, metadataJSON, legs)
 
 	if _, err := conn.ExecContext(ctx,
 		`INSERT INTO journal_entries (tenant_id, seq, entry_id, entry_type, idempotency_key, hold_id, currency, metadata_json, committed_ns, prev_hash, entry_hash)
@@ -123,8 +123,4 @@ func appendJournalEntrySQLite(
 		return ledger.JournalEntry{}, err
 	}
 	return entry, nil
-}
-
-func computeStoredEntryHash(seq uint64, prev [32]byte, tenantID, idemKey, currency string, committedNs int64, legs []ledger.Leg) [32]byte {
-	return ledger.ComputeEntryHash(seq, prev, tenantID, idemKey, currency, committedNs, legs)
 }

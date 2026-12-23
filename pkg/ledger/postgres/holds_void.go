@@ -26,6 +26,9 @@ func releaseHoldTxPG(
 	if err != nil {
 		return ledger.JournalEntry{}, false, err
 	}
+	if existing, ok, err := checkIdempotentJournalPG(ctx, tx, tenantID, idemKey, reqHash); err != nil || ok {
+		return existing, false, err
+	}
 
 	// Level 2: Lock holds row and verify active status.
 	hr, err := lockHoldForUpdatePG(ctx, tx, tenantID, holdID)
@@ -109,23 +112,57 @@ func (s *Store) VoidHold(ctx context.Context, tenantID, holdID, idemKey string) 
 	return result, err
 }
 
+func clampSweepAsOf(asOf time.Time) int64 {
+	now := time.Now().UTC()
+	if asOf.IsZero() || asOf.After(now) {
+		return now.UnixNano()
+	}
+	return asOf.UTC().UnixNano()
+}
+
 func (s *Store) SweepExpiredHolds(ctx context.Context, asOf time.Time, limit int) (int, error) {
+	return s.sweepExpiredPG(ctx, "", asOf, limit)
+}
+
+func (s *Store) SweepTenantExpiredHolds(ctx context.Context, tenantID string, asOf time.Time, limit int) (int, error) {
+	tID, err := ledger.ValidateIdentifier(tenantID, "tenant_id")
+	if err != nil {
+		return 0, err
+	}
+	return s.sweepExpiredPG(ctx, tID, asOf, limit)
+}
+
+func (s *Store) sweepExpiredPG(ctx context.Context, filterTenant string, asOf time.Time, limit int) (int, error) {
 	if limit <= 0 {
 		limit = 1000
 	}
-	asOfNs := asOf.UTC().UnixNano()
+	asOfNs := clampSweepAsOf(asOf)
 
 	type candidate struct {
 		tenantID string
 		holdID   string
 	}
-	rows, err := s.pool.Query(ctx,
-		`SELECT tenant_id, hold_id FROM holds
-		 WHERE status = $1 AND expires_ns <= $2
-		 ORDER BY expires_ns ASC, tenant_id COLLATE "C" ASC, hold_id COLLATE "C" ASC
-		 LIMIT $3`,
-		ledger.HoldStatusActive, asOfNs, limit,
+	var (
+		rows pgx.Rows
+		err  error
 	)
+	if filterTenant != "" {
+		rows, err = s.pool.Query(ctx,
+			`SELECT tenant_id, hold_id FROM holds
+			 WHERE status = $1 AND tenant_id = $2 AND expires_ns <= $3
+			 ORDER BY expires_ns ASC, tenant_id COLLATE "C" ASC, hold_id COLLATE "C" ASC
+			 LIMIT $4`,
+			ledger.HoldStatusActive, filterTenant, asOfNs, limit,
+		)
+	} else {
+		rows, err = s.pool.Query(ctx,
+			`SELECT tenant_id, hold_id FROM holds
+			 WHERE status = $1 AND expires_ns <= $2
+			 ORDER BY expires_ns ASC, tenant_id COLLATE "C" ASC, hold_id COLLATE "C" ASC
+			 LIMIT $3`,
+			ledger.HoldStatusActive, asOfNs, limit,
+		)
+	}
 	if err != nil {
 		return 0, err
 	}

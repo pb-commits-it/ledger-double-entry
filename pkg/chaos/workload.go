@@ -16,20 +16,22 @@ import (
 const walletSeedMinor int64 = 500_000 // $5,000.00 per wallet
 
 type chaosState struct {
-	sup                 *daemonSupervisor
-	client              *http.Client
-	tenant              string
-	wallets             int
-	walletDeltas        []atomic.Int64
-	transfersPosted     atomic.Int64
-	partialCaptures     atomic.Int64
-	holdsVoided         atomic.Int64
-	overdraftRejections atomic.Int64
-	idempotentReplays   atomic.Int64
-	networkRetries      atomic.Int64
+	sup                  *daemonSupervisor
+	client               *http.Client
+	tenant               string
+	wallets              int
+	walletDeltas         []atomic.Int64
+	transfersPosted      atomic.Int64
+	partialCaptures      atomic.Int64
+	holdsVoided          atomic.Int64
+	overdraftRejections  atomic.Int64
+	idempotentReplays    atomic.Int64
+	scheduledReplays     atomic.Int64
+	crashRecoveryReplays atomic.Int64
+	networkRetries       atomic.Int64
 }
 
-func (cs *chaosState) postWithRetry(ctx context.Context, path, idemKey string, body []byte) (int, bool, []byte, error) {
+func (cs *chaosState) postJSON(ctx context.Context, path, idemKey string, body []byte, scheduledReplay bool) (int, bool, []byte, error) {
 	const maxNetRetries = 80
 	for attempt := 0; attempt <= maxNetRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -62,6 +64,11 @@ func (cs *chaosState) postWithRetry(ctx context.Context, path, idemKey string, b
 		replayed := resp.Header.Get("X-Idempotent-Replay") == "true"
 		if replayed {
 			cs.idempotentReplays.Add(1)
+			if scheduledReplay {
+				cs.scheduledReplays.Add(1)
+			} else {
+				cs.crashRecoveryReplays.Add(1)
+			}
 		}
 		return resp.StatusCode, replayed, respBytes, nil
 	}
@@ -70,7 +77,7 @@ func (cs *chaosState) postWithRetry(ctx context.Context, path, idemKey string, b
 
 func (cs *chaosState) seedAccounts(ctx context.Context) error {
 	createBody := fmt.Sprintf(`{"tenant_id":%q,"account_id":"acct_treasury","name":"Treasury","currency":"USD","normal_side":"debit_normal","enforce_non_negative":false}`, cs.tenant)
-	if code, _, out, err := cs.postWithRetry(ctx, "/v1/accounts", "", []byte(createBody)); err != nil || (code != http.StatusCreated && code != http.StatusConflict) {
+	if code, _, out, err := cs.postJSON(ctx, "/v1/accounts", "", []byte(createBody), false); err != nil || (code != http.StatusCreated && code != http.StatusConflict) {
 		return fmt.Errorf("create treasury status=%d err=%v body=%s", code, err, out)
 	}
 	legs := make([]ledger.Leg, 0, cs.wallets+1)
@@ -78,7 +85,7 @@ func (cs *chaosState) seedAccounts(ctx context.Context) error {
 	for w := 0; w < cs.wallets; w++ {
 		wID := fmt.Sprintf("acct_w_%03d", w)
 		wb := fmt.Sprintf(`{"tenant_id":%q,"account_id":%q,"name":%q,"currency":"USD","normal_side":"credit_normal","enforce_non_negative":true}`, cs.tenant, wID, wID)
-		if code, _, out, err := cs.postWithRetry(ctx, "/v1/accounts", "", []byte(wb)); err != nil || (code != http.StatusCreated && code != http.StatusConflict) {
+		if code, _, out, err := cs.postJSON(ctx, "/v1/accounts", "", []byte(wb), false); err != nil || (code != http.StatusCreated && code != http.StatusConflict) {
 			return fmt.Errorf("create %s status=%d err=%v body=%s", wID, code, err, out)
 		}
 		legs = append(legs, ledger.Leg{AccountID: wID, Direction: ledger.Credit, AmountMinor: walletSeedMinor})
@@ -87,7 +94,7 @@ func (cs *chaosState) seedAccounts(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	code, _, out, err := cs.postWithRetry(ctx, "/v1/transfers", "chaos-seed-all", seedPayload)
+	code, _, out, err := cs.postJSON(ctx, "/v1/transfers", "chaos-seed-all", seedPayload, false)
 	if err != nil || (code != http.StatusCreated && code != http.StatusOK) {
 		return fmt.Errorf("seed wallets status=%d err=%v body=%s", code, err, out)
 	}
@@ -105,7 +112,7 @@ func (cs *chaosState) executeOp(ctx context.Context, opIdx int) error {
 	switch {
 	case opIdx%25 == 7:
 		body := fmt.Sprintf(`{"tenant_id":%q,"currency":"USD","legs":[{"account_id":%q,"direction":"debit","amount_minor":90000000},{"account_id":%q,"direction":"credit","amount_minor":90000000}]}`, cs.tenant, srcAcct, dstAcct)
-		code, _, out, err := cs.postWithRetry(ctx, "/v1/transfers", fmt.Sprintf("od-%07d", opIdx), []byte(body))
+		code, _, out, err := cs.postJSON(ctx, "/v1/transfers", fmt.Sprintf("od-%07d", opIdx), []byte(body), false)
 		if err != nil {
 			return err
 		}
@@ -123,7 +130,7 @@ func (cs *chaosState) executeOp(ctx context.Context, opIdx int) error {
 		}
 		exp := time.Now().UTC().Add(ttl).Format(time.RFC3339Nano)
 		hBody := fmt.Sprintf(`{"tenant_id":%q,"hold_id":%q,"debit_account_id":%q,"credit_account_id":%q,"currency":"USD","amount_minor":50,"expires_at":%q}`, cs.tenant, holdID, srcAcct, dstAcct, exp)
-		code, _, out, err := cs.postWithRetry(ctx, "/v1/holds", fmt.Sprintf("hm-%07d", opIdx), []byte(hBody))
+		code, _, out, err := cs.postJSON(ctx, "/v1/holds", fmt.Sprintf("hm-%07d", opIdx), []byte(hBody), false)
 		if err != nil || code == http.StatusUnprocessableEntity {
 			if code == http.StatusUnprocessableEntity {
 				cs.overdraftRejections.Add(1)
@@ -134,7 +141,7 @@ func (cs *chaosState) executeOp(ctx context.Context, opIdx int) error {
 			return fmt.Errorf("hold %d status=%d body=%s", opIdx, code, out)
 		}
 		if explicitVoid {
-			vCode, _, vOut, vErr := cs.postWithRetry(ctx, "/v1/holds/"+holdID+"/void", fmt.Sprintf("hv-%07d", opIdx), []byte(fmt.Sprintf(`{"tenant_id":%q}`, cs.tenant)))
+			vCode, _, vOut, vErr := cs.postJSON(ctx, "/v1/holds/"+holdID+"/void", fmt.Sprintf("hv-%07d", opIdx), []byte(fmt.Sprintf(`{"tenant_id":%q}`, cs.tenant)), false)
 			if vErr != nil || (vCode != http.StatusCreated && vCode != http.StatusOK) {
 				return fmt.Errorf("void %d status=%d err=%v body=%s", opIdx, vCode, vErr, vOut)
 			}
@@ -146,7 +153,7 @@ func (cs *chaosState) executeOp(ctx context.Context, opIdx int) error {
 		holdID := fmt.Sprintf("h_cap_%07d", opIdx)
 		exp := time.Now().UTC().Add(15 * time.Minute).Format(time.RFC3339Nano)
 		hBody := fmt.Sprintf(`{"tenant_id":%q,"hold_id":%q,"debit_account_id":%q,"credit_account_id":%q,"currency":"USD","amount_minor":120,"expires_at":%q}`, cs.tenant, holdID, srcAcct, dstAcct, exp)
-		code, _, out, err := cs.postWithRetry(ctx, "/v1/holds", fmt.Sprintf("hc-place-%07d", opIdx), []byte(hBody))
+		code, _, out, err := cs.postJSON(ctx, "/v1/holds", fmt.Sprintf("hc-place-%07d", opIdx), []byte(hBody), false)
 		if err != nil || code == http.StatusUnprocessableEntity {
 			if code == http.StatusUnprocessableEntity {
 				cs.overdraftRejections.Add(1)
@@ -156,7 +163,7 @@ func (cs *chaosState) executeOp(ctx context.Context, opIdx int) error {
 		if code != http.StatusCreated && code != http.StatusOK {
 			return fmt.Errorf("place hold %d status=%d body=%s", opIdx, code, out)
 		}
-		cCode, _, cOut, cErr := cs.postWithRetry(ctx, "/v1/holds/"+holdID+"/capture", fmt.Sprintf("hc-cap-%07d", opIdx), []byte(fmt.Sprintf(`{"tenant_id":%q,"amount_minor":75}`, cs.tenant)))
+		cCode, _, cOut, cErr := cs.postJSON(ctx, "/v1/holds/"+holdID+"/capture", fmt.Sprintf("hc-cap-%07d", opIdx), []byte(fmt.Sprintf(`{"tenant_id":%q,"amount_minor":75}`, cs.tenant)), false)
 		if cErr != nil || (cCode != http.StatusCreated && cCode != http.StatusOK) {
 			return fmt.Errorf("capture hold %d status=%d err=%v body=%s", opIdx, cCode, cErr, cOut)
 		}
@@ -169,7 +176,7 @@ func (cs *chaosState) executeOp(ctx context.Context, opIdx int) error {
 		amt := int64((opIdx % 40) + 1)
 		idem := fmt.Sprintf("tx-%07d", opIdx)
 		body := fmt.Sprintf(`{"tenant_id":%q,"currency":"USD","legs":[{"account_id":%q,"direction":"debit","amount_minor":%d},{"account_id":%q,"direction":"credit","amount_minor":%d}]}`, cs.tenant, srcAcct, amt, dstAcct, amt)
-		code, _, out, err := cs.postWithRetry(ctx, "/v1/transfers", idem, []byte(body))
+		code, _, out, err := cs.postJSON(ctx, "/v1/transfers", idem, []byte(body), false)
 		if err != nil || code == http.StatusUnprocessableEntity {
 			if code == http.StatusUnprocessableEntity {
 				cs.overdraftRejections.Add(1)
@@ -183,7 +190,7 @@ func (cs *chaosState) executeOp(ctx context.Context, opIdx int) error {
 		cs.walletDeltas[dstIdx].Add(amt)
 		cs.transfersPosted.Add(1)
 		if opIdx%30 == 0 {
-			rCode, replayed, rOut, rErr := cs.postWithRetry(ctx, "/v1/transfers", idem, []byte(body))
+			rCode, replayed, rOut, rErr := cs.postJSON(ctx, "/v1/transfers", idem, []byte(body), true)
 			if rErr != nil || rCode != http.StatusOK || !replayed {
 				return fmt.Errorf("replay %s code=%d replayed=%v err=%v body=%s", idem, rCode, replayed, rErr, rOut)
 			}

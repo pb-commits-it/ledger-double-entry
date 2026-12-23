@@ -10,8 +10,17 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+func (t *simTx) trackRows(rows [][]any) (pgx.Rows, error) {
+	sr := &simRows{rows: rows}
+	t.openRows = sr
+	return sr, nil
+}
+
 func (t *simTx) Query(ctx context.Context, sqlStr string, args ...any) (pgx.Rows, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := t.checkConnNotBusy(); err != nil {
 		return nil, err
 	}
 	norm := normalizeSQL(sqlStr)
@@ -44,60 +53,18 @@ func (t *simTx) Query(ctx context.Context, sqlStr string, args ...any) (pgx.Rows
 				})
 			}
 		}
-		return &simRows{rows: out}, nil
+		return t.trackRows(out)
+
+	case strings.Contains(norm, "from holds where status = $1 and tenant_id = $2 and expires_ns <= $3"):
+		status, tID, asOfNs, limit := args[0].(string), args[1].(string), args[2].(int64), args[3].(int)
+		return t.queryExpiringHolds(status, tID, asOfNs, limit)
 
 	case strings.Contains(norm, "from holds where status = $1 and expires_ns <= $2"):
-		status := args[0].(string)
-		asOfNs := args[1].(int64)
-		limit := args[2].(int)
-		var matches []holdRec
-		for _, hr := range t.working.holds {
-			if hr.status == status && hr.expiresNs <= asOfNs {
-				matches = append(matches, hr)
-			}
-		}
-		slices.SortFunc(matches, func(a, b holdRec) int {
-			if c := cmp.Compare(a.expiresNs, b.expiresNs); c != 0 {
-				return c
-			}
-			if c := cmp.Compare(a.tenantID, b.tenantID); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.holdID, b.holdID)
-		})
-		if len(matches) > limit {
-			matches = matches[:limit]
-		}
-		out := make([][]any, len(matches))
-		for i, m := range matches {
-			out[i] = []any{m.tenantID, m.holdID}
-		}
-		return &simRows{rows: out}, nil
+		status, asOfNs, limit := args[0].(string), args[1].(int64), args[2].(int)
+		return t.queryExpiringHolds(status, "", asOfNs, limit)
 
-	case strings.Contains(norm, "from journal_entries where tenant_id = $1 order by seq asc"):
-		tID := args[0].(string)
-		list := append([]journalRec(nil), t.working.entries[tID]...)
-		slices.SortFunc(list, func(a, b journalRec) int { return cmp.Compare(a.seq, b.seq) })
-		out := make([][]any, len(list))
-		for i, e := range list {
-			out[i] = []any{e.seq, e.entryType, e.idemKey, e.currency, e.committedNs, e.prevHash, e.entryHash}
-		}
-		return &simRows{rows: out}, nil
-
-	case strings.Contains(norm, "from ledger_postings where tenant_id = $1 order by entry_seq asc, leg_index asc"):
-		tID := args[0].(string)
-		list := append([]postingRec(nil), t.working.postings[tID]...)
-		slices.SortFunc(list, func(a, b postingRec) int {
-			if c := cmp.Compare(a.entrySeq, b.entrySeq); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.legIndex, b.legIndex)
-		})
-		out := make([][]any, len(list))
-		for i, p := range list {
-			out[i] = []any{p.entrySeq, p.accountID, p.direction, p.amountMinor}
-		}
-		return &simRows{rows: out}, nil
+	case strings.Contains(norm, "from journal_entries e left join ledger_postings p"):
+		return t.queryJoinedEntries(args[0].(string))
 
 	case strings.Contains(norm, "from holds where tenant_id = $1 and status = $2"):
 		tID, st := args[0].(string), args[1].(string)
@@ -107,7 +74,7 @@ func (t *simTx) Query(ctx context.Context, sqlStr string, args ...any) (pgx.Rows
 				out = append(out, []any{hr.debitAccountID, hr.creditAccountID, hr.amountMinor})
 			}
 		}
-		return &simRows{rows: out}, nil
+		return t.trackRows(out)
 
 	case strings.Contains(norm, "from accounts where tenant_id = $1 order by account_id"):
 		tID := args[0].(string)
@@ -125,17 +92,82 @@ func (t *simTx) Query(ctx context.Context, sqlStr string, args ...any) (pgx.Rows
 				r.postedDebits, r.postedCredits, r.pendingDebits, r.pendingCredits,
 			}
 		}
-		return &simRows{rows: out}, nil
+		return t.trackRows(out)
 	}
 	return nil, fmt.Errorf("unsupported query SQL: %s", norm)
+}
+
+func (t *simTx) queryExpiringHolds(status, filterTenant string, asOfNs int64, limit int) (pgx.Rows, error) {
+	var matches []holdRec
+	for _, hr := range t.working.holds {
+		if hr.status == status && hr.expiresNs <= asOfNs && (filterTenant == "" || hr.tenantID == filterTenant) {
+			matches = append(matches, hr)
+		}
+	}
+	slices.SortFunc(matches, func(a, b holdRec) int {
+		if c := cmp.Compare(a.expiresNs, b.expiresNs); c != 0 {
+			return c
+		}
+		return cmp.Or(cmp.Compare(a.tenantID, b.tenantID), cmp.Compare(a.holdID, b.holdID))
+	})
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+	out := make([][]any, len(matches))
+	for i, m := range matches {
+		out[i] = []any{m.tenantID, m.holdID}
+	}
+	return t.trackRows(out)
+}
+
+func (t *simTx) queryJoinedEntries(tID string) (pgx.Rows, error) {
+	entries := append([]journalRec(nil), t.working.entries[tID]...)
+	slices.SortFunc(entries, func(a, b journalRec) int { return cmp.Compare(a.seq, b.seq) })
+	postings := append([]postingRec(nil), t.working.postings[tID]...)
+	slices.SortFunc(postings, func(a, b postingRec) int {
+		return cmp.Or(cmp.Compare(a.entrySeq, b.entrySeq), cmp.Compare(a.legIndex, b.legIndex))
+	})
+	bySeq := make(map[int64][]postingRec, len(entries))
+	for _, p := range postings {
+		bySeq[p.entrySeq] = append(bySeq[p.entrySeq], p)
+	}
+	var out [][]any
+	for _, e := range entries {
+		legs := bySeq[e.seq]
+		if len(legs) == 0 {
+			out = append(out, []any{e.seq, e.entryID, e.entryType, e.idemKey, e.holdID, e.currency, e.metadataJSON, e.committedNs, e.prevHash, e.entryHash, nil, nil, nil})
+			continue
+		}
+		for _, p := range legs {
+			out = append(out, []any{e.seq, e.entryID, e.entryType, e.idemKey, e.holdID, e.currency, e.metadataJSON, e.committedNs, e.prevHash, e.entryHash, p.accountID, p.direction, p.amountMinor})
+		}
+	}
+	return t.trackRows(out)
 }
 
 func (t *simTx) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Row {
 	if err := ctx.Err(); err != nil {
 		return &simRow{err: err}
 	}
+	if err := t.checkConnNotBusy(); err != nil {
+		return &simRow{err: err}
+	}
 	norm := normalizeSQL(sqlStr)
 	switch {
+	case strings.Contains(norm, "select coalesce(min(p.entry_seq), 0)"):
+		tID := args[0].(string)
+		known := make(map[int64]bool, len(t.working.entries[tID]))
+		for _, e := range t.working.entries[tID] {
+			known[e.seq] = true
+		}
+		var minOrphan int64
+		for _, p := range t.working.postings[tID] {
+			if !known[p.entrySeq] && (minOrphan == 0 || p.entrySeq < minOrphan) {
+				minOrphan = p.entrySeq
+			}
+		}
+		return &simRow{vals: []any{minOrphan}}
+
 	case strings.Contains(norm, "from idempotency_keys where tenant_id = $1 and idem_key = $2"):
 		k := key2(args[0].(string), args[1].(string))
 		if rec, ok := t.addedIdems[k]; ok {
@@ -165,10 +197,7 @@ func (t *simTx) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Ro
 		if !ok {
 			return &simRow{err: pgx.ErrNoRows}
 		}
-		return &simRow{vals: []any{
-			rec.currency, rec.normalSide, rec.enforceNonNeg,
-			rec.postedDebits, rec.postedCredits, rec.pendingDebits, rec.pendingCredits,
-		}}
+		return &simRow{vals: []any{rec.currency, rec.normalSide, rec.enforceNonNeg, rec.postedDebits, rec.postedCredits, rec.pendingDebits, rec.pendingCredits}}
 
 	case strings.Contains(norm, "from holds where tenant_id = $1 and hold_id = $2"):
 		if strings.Contains(norm, "for update") && t.pool.opts.EnforceByteLockOrder {
@@ -181,9 +210,7 @@ func (t *simTx) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Ro
 		if !ok {
 			return &simRow{err: pgx.ErrNoRows}
 		}
-		return &simRow{vals: []any{
-			hr.holdID, hr.debitAccountID, hr.creditAccountID, hr.currency, hr.amountMinor, hr.status, hr.expiresNs,
-		}}
+		return &simRow{vals: []any{hr.holdID, hr.debitAccountID, hr.creditAccountID, hr.currency, hr.amountMinor, hr.status, hr.expiresNs}}
 	}
 	return &simRow{err: fmt.Errorf("unsupported queryrow SQL: %s", norm)}
 }

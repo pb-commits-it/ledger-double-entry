@@ -53,7 +53,6 @@ func TestPostgresConformanceAnd40001Retry(t *testing.T) {
 		}
 	}
 
-	// Fund Alice $100.00 (note reverse input order acct_z_treasury -> acct_a_alice exercises canonical sorting).
 	if _, err := s.PostTransfer(ctx, ledger.PostCommand{
 		TenantID: tenant, IdempotencyKey: "pg-seed", Currency: "USD",
 		Legs: []ledger.Leg{
@@ -64,7 +63,6 @@ func TestPostgresConformanceAnd40001Retry(t *testing.T) {
 		t.Fatalf("seed PostTransfer: %v", err)
 	}
 
-	// Mutated replay must fail with ErrIdempotencyConflict.
 	if _, err := s.PostTransfer(ctx, ledger.PostCommand{
 		TenantID: tenant, IdempotencyKey: "pg-seed", Currency: "USD",
 		Legs: []ledger.Leg{
@@ -75,37 +73,55 @@ func TestPostgresConformanceAnd40001Retry(t *testing.T) {
 		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
 	}
 
-	// 20 concurrent $60 holds -> 1 succeeds, 19 ErrInsufficientFunds even under injected 40001 retries.
-	var okCount, insuffCount atomic.Int32
-	var winHold ledger.Hold
-	var mu sync.Mutex
-	var wg sync.WaitGroup
+	// B3 regression check: 16 concurrent PlaceHold calls with the SAME Idempotency-Key and empty
+	// HoldID must return 1 fresh creation (Replayed=false) and 15 replays (Replayed=true), 0 errors.
 	exp := time.Now().UTC().Add(20 * time.Minute)
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+	var createdSame, replayedSame atomic.Int32
+	var wgSame sync.WaitGroup
+	startSame := make(chan struct{})
+	for i := 0; i < 16; i++ {
+		wgSame.Add(1)
+		go func() {
+			defer wgSame.Done()
+			<-startSame
 			h, err := s.PlaceHold(ctx, ledger.HoldCommand{
-				TenantID: tenant, HoldID: fmt.Sprintf("pg_hold_%02d", idx),
-				IdempotencyKey:  fmt.Sprintf("pg_idem_%02d", idx),
+				TenantID:        tenant,
+				IdempotencyKey:  "same-hold-idem-key",
 				DebitAccountID:  "acct_z_treasury",
 				CreditAccountID: "acct_a_alice",
 				Currency:        "USD",
-				AmountMinor:     1,
+				AmountMinor:     25,
 				ExpiresAt:       exp,
 			})
-			_ = h
-			_ = err
-		}(i)
+			if err != nil {
+				t.Errorf("concurrent same-key PlaceHold failed: %v", err)
+				return
+			}
+			if h.Replayed {
+				replayedSame.Add(1)
+			} else {
+				createdSame.Add(1)
+			}
+		}()
 	}
-	wg.Wait()
+	close(startSame)
+	wgSame.Wait()
+	if createdSame.Load() != 1 || replayedSame.Load() != 15 {
+		t.Fatalf("expected 1 created and 15 replayed on concurrent PlaceHold, got created=%d replayed=%d",
+			createdSame.Load(), replayedSame.Load())
+	}
 
-	// Now test guarded Alice ($100.00 available; pending inflow of $0.20 above must NOT increase available!).
+	// Verify pending inflow ($0.25) did not inflate Alice's spendable available balance ($100.00).
 	balBefore, err := s.GetBalance(ctx, tenant, "acct_a_alice")
 	if err != nil || balBefore.Available != 10_000 {
 		t.Fatalf("pending inflow must not inflate available: got %+v, err=%v", balBefore, err)
 	}
 
+	// 20 concurrent $60 holds -> 1 succeeds, 19 ErrInsufficientFunds.
+	var okCount, insuffCount atomic.Int32
+	var winHold ledger.Hold
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
 		go func(idx int) {
@@ -132,28 +148,29 @@ func TestPostgresConformanceAnd40001Retry(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-
 	if okCount.Load() != 1 || insuffCount.Load() != 19 {
 		t.Fatalf("expected 1 ok and 19 insufficient, got ok=%d insuff=%d", okCount.Load(), insuffCount.Load())
 	}
 
-	// Partial capture $45 -> Alice available $55.
 	if _, err := s.CaptureHold(ctx, ledger.CaptureCommand{
 		TenantID: tenant, HoldID: winHold.HoldID, IdempotencyKey: "pg-cap-45", AmountMinor: 4_500,
 	}); err != nil {
 		t.Fatalf("CaptureHold: %v", err)
 	}
-
 	aliceFinal, err := s.GetBalance(ctx, tenant, "acct_a_alice")
 	if err != nil || aliceFinal.Available != 5_500 || aliceFinal.PendingDebits != 0 {
 		t.Fatalf("expected Alice available 5500 and pendingDebits 0, got %+v, err=%v", aliceFinal, err)
 	}
 
-	// Direct SQL mutation on ledger_postings must fail via 23000 trigger.
+	// VerifyIntegrity must pass on single-query LEFT JOIN (B1).
+	rec, err := s.VerifyIntegrity(ctx, tenant)
+	if err != nil || !rec.Verified || rec.HeadSeq != 2 {
+		t.Fatalf("VerifyIntegrity failed: rec=%+v err=%v", rec, err)
+	}
+
 	if _, err := s.Pool().Exec(ctx, `DELETE FROM ledger_postings WHERE tenant_id = $1`, tenant); err == nil {
 		t.Fatalf("expected postgres trigger to reject DELETE on ledger_postings")
 	}
-
 	if sim != nil && sim.RetriesObserved() == 0 {
 		t.Fatalf("expected 40001 retry path to execute")
 	}

@@ -95,7 +95,9 @@ func main() {
 	}
 	fmt.Fprintf(os.Stdout, "ledgerd listening on http://%s (driver=%s)\n", actualAddr, *driver)
 
-	srv := httpapi.NewHTTPServer(actualAddr, httpapi.NewHandler(eng))
+	srv := httpapi.NewHTTPServer(actualAddr, httpapi.NewHandlerWithOptions(eng, httpapi.Options{
+		AllowNonLoopback: *allowNonLoopback,
+	}))
 	errCh := make(chan error, 1)
 	go func() {
 		if sErr := srv.Serve(ln); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {

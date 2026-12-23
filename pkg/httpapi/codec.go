@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
@@ -34,6 +36,42 @@ func ValidateListenAddr(addr string, allowNonLoopback bool) error {
 		return fmt.Errorf("refusing non-loopback listen address %q without --allow-non-loopback", addr)
 	}
 	return nil
+}
+
+func isLoopbackHostHeader(rawHost string) bool {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return false
+	}
+	if splitHost, _, err := net.SplitHostPort(h); err == nil {
+		h = splitHost
+	} else if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// enforceLoopbackAndCSRFGuards blocks DNS-rebinding Host headers and cross-origin browser CSRF.
+func enforceLoopbackAndCSRFGuards(w http.ResponseWriter, r *http.Request, opts Options) bool {
+	if !opts.AllowNonLoopback && !isLoopbackHostHeader(r.Host) {
+		writeErr(w, http.StatusForbidden, "forbidden_host", "Host header must be loopback (127.0.0.1, [::1], or localhost)")
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		writeErr(w, http.StatusForbidden, "forbidden_origin", "cross-site browser requests are prohibited")
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !slices.Contains(opts.AllowedOrigins, origin) {
+			writeErr(w, http.StatusForbidden, "forbidden_origin", "Origin header is not allowlisted")
+			return false
+		}
+	}
+	return true
 }
 
 type apiError struct {
@@ -75,9 +113,15 @@ func writeDomainError(w http.ResponseWriter, err error) {
 	}
 }
 
-// decodeStrictJSON bounds body reads to MaxBodyBytes and uses UseNumber() so JSON floats or
-// exponential numbers targeting int64 minor-unit fields are deterministically rejected.
+// decodeStrictJSON enforces Content-Type: application/json, bounds body reads to MaxBodyBytes,
+// and uses UseNumber() so JSON floats targeting int64 fields are deterministically rejected.
 func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	mt, _, ctErr := mime.ParseMediaType(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if ctErr != nil || !strings.EqualFold(mt, "application/json") {
+		writeErr(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		return false
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 	defer r.Body.Close()
 
@@ -107,21 +151,20 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
+// resolveIdempotencyKey strictly requires the Idempotency-Key HTTP header (body-only keys are
+// rejected so cross-origin simple requests cannot bypass CORS preflight).
 func resolveIdempotencyKey(w http.ResponseWriter, r *http.Request, bodyKey string) (string, bool) {
 	hdr := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	bKey := strings.TrimSpace(bodyKey)
-	if hdr == "" && bKey == "" {
-		writeErr(w, http.StatusBadRequest, "missing_idempotency_key", "Idempotency-Key header is required")
+	if hdr == "" {
+		writeErr(w, http.StatusBadRequest, "missing_idempotency_key", "Idempotency-Key HTTP header is required")
 		return "", false
 	}
-	if hdr != "" && bKey != "" && hdr != bKey {
+	bKey := strings.TrimSpace(bodyKey)
+	if bKey != "" && hdr != bKey {
 		writeErr(w, http.StatusBadRequest, "idempotency_key_mismatch", "Idempotency-Key header and body field disagree")
 		return "", false
 	}
-	if hdr != "" {
-		return hdr, true
-	}
-	return bKey, true
+	return hdr, true
 }
 
 func resolveTenantQuery(r *http.Request) string {

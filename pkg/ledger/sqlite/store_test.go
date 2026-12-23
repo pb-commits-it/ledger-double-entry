@@ -25,50 +25,23 @@ func openTestStore(t *testing.T) *sqlite.Store {
 func seedWalletAndTreasury(t *testing.T, s *sqlite.Store, tenant string, fundMinor int64) {
 	t.Helper()
 	ctx := context.Background()
-	_, err := s.CreateAccount(ctx, ledger.CreateAccountReq{
-		TenantID:           tenant,
-		AccountID:          "acct_treasury",
-		Name:               "Platform Treasury Cash",
-		Currency:           "USD",
-		NormalSide:         ledger.DebitNormal,
-		EnforceNonNegative: false,
-	})
-	if err != nil {
-		t.Fatalf("CreateAccount treasury: %v", err)
-	}
-	_, err = s.CreateAccount(ctx, ledger.CreateAccountReq{
-		TenantID:           tenant,
-		AccountID:          "acct_alice",
-		Name:               "Alice Customer Wallet",
-		Currency:           "USD",
-		NormalSide:         ledger.CreditNormal,
-		EnforceNonNegative: true,
-	})
-	if err != nil {
-		t.Fatalf("CreateAccount alice: %v", err)
-	}
-	_, err = s.CreateAccount(ctx, ledger.CreateAccountReq{
-		TenantID:           tenant,
-		AccountID:          "acct_bob",
-		Name:               "Bob Customer Wallet",
-		Currency:           "USD",
-		NormalSide:         ledger.CreditNormal,
-		EnforceNonNegative: true,
-	})
-	if err != nil {
-		t.Fatalf("CreateAccount bob: %v", err)
+	for _, req := range []ledger.CreateAccountReq{
+		{TenantID: tenant, AccountID: "acct_treasury", Name: "Platform Treasury Cash", Currency: "USD", NormalSide: ledger.DebitNormal, EnforceNonNegative: false},
+		{TenantID: tenant, AccountID: "acct_alice", Name: "Alice Customer Wallet", Currency: "USD", NormalSide: ledger.CreditNormal, EnforceNonNegative: true},
+		{TenantID: tenant, AccountID: "acct_bob", Name: "Bob Customer Wallet", Currency: "USD", NormalSide: ledger.CreditNormal, EnforceNonNegative: true},
+	} {
+		if _, err := s.CreateAccount(ctx, req); err != nil {
+			t.Fatalf("CreateAccount(%s): %v", req.AccountID, err)
+		}
 	}
 	if fundMinor > 0 {
-		_, err = s.PostTransfer(ctx, ledger.PostCommand{
-			TenantID:       tenant,
-			IdempotencyKey: "seed-alice",
-			Currency:       "USD",
+		if _, err := s.PostTransfer(ctx, ledger.PostCommand{
+			TenantID: tenant, IdempotencyKey: "seed-alice", Currency: "USD",
 			Legs: []ledger.Leg{
 				{AccountID: "acct_treasury", Direction: ledger.Debit, AmountMinor: fundMinor},
 				{AccountID: "acct_alice", Direction: ledger.Credit, AmountMinor: fundMinor},
 			},
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatalf("seed PostTransfer: %v", err)
 		}
 	}
@@ -205,5 +178,25 @@ func TestIdempotencyAndImmutabilityTriggers(t *testing.T) {
 	}
 	if _, err := s.DB().ExecContext(ctx, `DELETE FROM journal_entries`); err == nil {
 		t.Fatalf("expected SQLite trigger to reject DELETE on journal_entries")
+	}
+}
+
+func TestSQLiteInMemoryAndEmptyDSNNoHang(t *testing.T) {
+	for _, dsn := range []string{":memory:", ""} {
+		ctx := context.Background()
+		s, err := sqlite.Open(ctx, dsn)
+		if err != nil {
+			t.Fatalf("sqlite.Open(%q): %v", dsn, err)
+		}
+		seedWalletAndTreasury(t, s, "t_mem", 5_000)
+		bal, err := s.GetBalance(ctx, "t_mem", "acct_alice")
+		if err != nil || bal.Available != 5_000 {
+			t.Fatalf("GetBalance(%q) got %+v, err=%v", dsn, bal, err)
+		}
+		rec, err := s.VerifyIntegrity(ctx, "t_mem")
+		if err != nil || !rec.Verified {
+			t.Fatalf("VerifyIntegrity(%q) got %+v, err=%v", dsn, rec, err)
+		}
+		_ = s.Close()
 	}
 }

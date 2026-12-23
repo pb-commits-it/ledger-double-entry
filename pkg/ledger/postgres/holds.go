@@ -95,6 +95,13 @@ func (s *Store) PlaceHold(ctx context.Context, cmd ledger.HoldCommand) (ledger.H
 		if err != nil {
 			return err
 		}
+		// Under READ COMMITTED, re-checking idempotency after acquiring Level-1 account locks
+		// observes any concurrent sibling that committed while we waited on FOR UPDATE.
+		if existing, ok, err := checkIdempotentHoldPG(ctx, tx, validCmd.TenantID, validCmd.IdempotencyKey, reqHash); err != nil || ok {
+			result = existing
+			return err
+		}
+
 		debAcct := accts[validCmd.DebitAccountID]
 		credAcct := accts[validCmd.CreditAccountID]
 		if debAcct.currency != validCmd.Currency || credAcct.currency != validCmd.Currency {
@@ -130,20 +137,13 @@ func (s *Store) PlaceHold(ctx context.Context, cmd ledger.HoldCommand) (ledger.H
 
 		nowNs := time.Now().UTC().UnixNano()
 		expNs := validCmd.ExpiresAt.UnixNano()
-		_, err = tx.Exec(ctx,
+		if _, err := tx.Exec(ctx,
 			`INSERT INTO holds (tenant_id, hold_id, idempotency_key, debit_account_id, credit_account_id, currency, amount_minor, captured_minor, status, expires_ns, created_ns, updated_ns, metadata_json)
 			 VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11, $12)`,
 			validCmd.TenantID, validCmd.HoldID, validCmd.IdempotencyKey,
 			validCmd.DebitAccountID, validCmd.CreditAccountID, validCmd.Currency,
 			validCmd.AmountMinor, ledger.HoldStatusActive, expNs, nowNs, nowNs, string(validCmd.MetadataJSON),
-		)
-		if cname, dup := isUniqueViolationPG(err); dup {
-			if cname == "holds_pkey" {
-				return ledger.ErrHoldExists
-			}
-			return err
-		}
-		if err != nil {
+		); err != nil {
 			return err
 		}
 
@@ -174,9 +174,12 @@ func (s *Store) PlaceHold(ctx context.Context, cmd ledger.HoldCommand) (ledger.H
 		)
 		return err
 	})
-	if cname, dup := isUniqueViolationPG(err); dup && isIdemConstraint(cname) {
+	if cname, dup := isUniqueViolationPG(err); dup {
 		if existing, ok, rErr := checkIdempotentHoldPG(ctx, s.pool, validCmd.TenantID, validCmd.IdempotencyKey, reqHash); rErr != nil || ok {
 			return existing, rErr
+		}
+		if cname == "holds_pkey" {
+			return ledger.Hold{}, ledger.ErrHoldExists
 		}
 	}
 	return result, err

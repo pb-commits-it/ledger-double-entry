@@ -27,7 +27,8 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		return nil, fmt.Errorf("sqlite open: %w", err)
 	}
 	if inMem {
-		db.SetMaxOpenConns(1)
+		db.SetMaxOpenConns(8)
+		db.SetMaxIdleConns(8)
 	} else {
 		db.SetMaxOpenConns(16)
 		db.SetMaxIdleConns(16)

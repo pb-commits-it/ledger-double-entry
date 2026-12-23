@@ -2,14 +2,16 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
 )
 
-// VerifyIntegrity streams every journal entry, posting, active hold, and account inside a
-// RepeatableRead read-only transaction to detect tampering or conservation drift.
+// VerifyIntegrity streams every journal entry and posting via a single LEFT JOIN query
+// (never opening two simultaneous result sets on a pgx.Tx connection) inside a RepeatableRead
+// read-only transaction to detect tampering or conservation drift.
 func (s *Store) VerifyIntegrity(ctx context.Context, tenantID string) (ledger.AuditReceipt, error) {
 	tID, err := ledger.ValidateIdentifier(tenantID, "tenant_id")
 	if err != nil {
@@ -41,74 +43,92 @@ func (s *Store) VerifyIntegrity(ctx context.Context, tenantID string) (ledger.Au
 	copy(headHash[:], headHashBytes)
 	auditor := ledger.NewChainAuditor(tID, uint64(headSeqI64), headHash)
 
-	pRows, err := roTx.Query(ctx,
-		`SELECT entry_seq, account_id, direction, amount_minor
-		 FROM ledger_postings WHERE tenant_id = $1
-		 ORDER BY entry_seq ASC, leg_index ASC`, tID,
+	jRows, err := roTx.Query(ctx,
+		`SELECT e.seq, e.entry_id, e.entry_type, e.idempotency_key, e.hold_id,
+		        e.currency, e.metadata_json, e.committed_ns, e.prev_hash, e.entry_hash,
+		        p.account_id, p.direction, p.amount_minor
+		 FROM journal_entries e
+		 LEFT JOIN ledger_postings p
+		   ON p.tenant_id = e.tenant_id AND p.entry_seq = e.seq
+		 WHERE e.tenant_id = $1
+		 ORDER BY e.seq ASC, p.leg_index ASC`, tID,
 	)
 	if err != nil {
 		return ledger.AuditReceipt{}, err
 	}
-	defer pRows.Close()
 
-	hasPosting := pRows.Next()
-	var pSeq int64
-	var pAcct string
-	var pDir int
-	var pAmt int64
-	readPosting := func() error {
-		return pRows.Scan(&pSeq, &pAcct, &pDir, &pAmt)
-	}
-	if hasPosting {
-		if err := readPosting(); err != nil {
-			return ledger.AuditReceipt{}, err
+	var (
+		hasCur                                               bool
+		curSeq                                               uint64
+		curID, curType, curIdem, curHoldID, curCurr, curMeta string
+		curNs                                                int64
+		curPrev, curHash                                     []byte
+		curLegs                                              []ledger.Leg
+	)
+	flushCur := func() error {
+		if !hasCur {
+			return nil
 		}
+		return auditor.FeedEntry(curSeq, curID, curType, curIdem, curHoldID, curCurr, curNs, []byte(curMeta), curPrev, curHash, curLegs)
 	}
 
-	eRows, err := roTx.Query(ctx,
-		`SELECT seq, entry_type, idempotency_key, currency, committed_ns, prev_hash, entry_hash
-		 FROM journal_entries WHERE tenant_id = $1
-		 ORDER BY seq ASC`, tID,
-	)
-	if err != nil {
-		return ledger.AuditReceipt{}, err
-	}
-	defer eRows.Close()
-
-	for eRows.Next() {
+	var feedErr error
+	for jRows.Next() {
 		var seqI64, committedNs int64
-		var entryType, idemKey, currency string
+		var entryID, entryType, idemKey, holdID, currency, metaJSON string
 		var prevHash, entryHash []byte
-		if err := eRows.Scan(&seqI64, &entryType, &idemKey, &currency, &committedNs, &prevHash, &entryHash); err != nil {
-			return ledger.AuditReceipt{}, err
+		var pAcct sql.NullString
+		var pDir, pAmt sql.NullInt64
+		if sErr := jRows.Scan(
+			&seqI64, &entryID, &entryType, &idemKey, &holdID,
+			&currency, &metaJSON, &committedNs, &prevHash, &entryHash,
+			&pAcct, &pDir, &pAmt,
+		); sErr != nil {
+			jRows.Close()
+			return ledger.AuditReceipt{}, sErr
 		}
-		if hasPosting && pSeq < seqI64 {
-			_ = auditor.FinishEntryStream(true, uint64(pSeq))
-			return auditor.Receipt(), ledger.ErrIntegrityViolation
-		}
-		var legs []ledger.Leg
-		for hasPosting && pSeq == seqI64 {
-			legs = append(legs, ledger.Leg{
-				AccountID: pAcct, Direction: ledger.Side(pDir), AmountMinor: pAmt,
-			})
-			hasPosting = pRows.Next()
-			if hasPosting {
-				if err := readPosting(); err != nil {
-					return ledger.AuditReceipt{}, err
-				}
+		uSeq := uint64(seqI64)
+		if !hasCur || uSeq != curSeq {
+			if fErr := flushCur(); fErr != nil {
+				feedErr = fErr
+				break
 			}
+			hasCur = true
+			curSeq = uSeq
+			curID, curType, curIdem, curHoldID = entryID, entryType, idemKey, holdID
+			curCurr, curMeta, curNs = currency, metaJSON, committedNs
+			curPrev = append(curPrev[:0], prevHash...)
+			curHash = append(curHash[:0], entryHash...)
+			curLegs = curLegs[:0]
 		}
-		if err := auditor.FeedEntry(uint64(seqI64), entryType, idemKey, currency, committedNs, prevHash, entryHash, legs); err != nil {
-			return auditor.Receipt(), ledger.ErrIntegrityViolation
+		if pAcct.Valid {
+			curLegs = append(curLegs, ledger.Leg{
+				AccountID: pAcct.String, Direction: ledger.Side(pDir.Int64), AmountMinor: pAmt.Int64,
+			})
 		}
 	}
-	if err := eRows.Err(); err != nil {
+	jRows.Close()
+	if feedErr != nil {
+		return auditor.Receipt(), ledger.ErrIntegrityViolation
+	}
+	if err := jRows.Err(); err != nil {
 		return ledger.AuditReceipt{}, err
 	}
-	if err := pRows.Err(); err != nil {
+	if err := flushCur(); err != nil {
+		return auditor.Receipt(), ledger.ErrIntegrityViolation
+	}
+
+	var orphanSeq int64
+	if err := roTx.QueryRow(ctx,
+		`SELECT COALESCE(MIN(p.entry_seq), 0)
+		 FROM ledger_postings p
+		 LEFT JOIN journal_entries e
+		   ON e.tenant_id = p.tenant_id AND e.seq = p.entry_seq
+		 WHERE p.tenant_id = $1 AND e.seq IS NULL`, tID,
+	).Scan(&orphanSeq); err != nil {
 		return ledger.AuditReceipt{}, err
 	}
-	if err := auditor.FinishEntryStream(hasPosting, uint64(pSeq)); err != nil {
+	if err := auditor.FinishEntryStream(orphanSeq > 0, uint64(orphanSeq)); err != nil {
 		return auditor.Receipt(), ledger.ErrIntegrityViolation
 	}
 
@@ -119,16 +139,22 @@ func (s *Store) VerifyIntegrity(ctx context.Context, tenantID string) (ledger.Au
 	if err != nil {
 		return ledger.AuditReceipt{}, err
 	}
-	defer hRows.Close()
+	var holdErr error
 	for hRows.Next() {
 		var deb, cred string
 		var amt int64
-		if err := hRows.Scan(&deb, &cred, &amt); err != nil {
-			return ledger.AuditReceipt{}, err
+		if sErr := hRows.Scan(&deb, &cred, &amt); sErr != nil {
+			hRows.Close()
+			return ledger.AuditReceipt{}, sErr
 		}
-		if err := auditor.FeedActiveHold(deb, cred, amt); err != nil {
-			return auditor.Receipt(), ledger.ErrIntegrityViolation
+		if fErr := auditor.FeedActiveHold(deb, cred, amt); fErr != nil {
+			holdErr = fErr
+			break
 		}
+	}
+	hRows.Close()
+	if holdErr != nil {
+		return auditor.Receipt(), ledger.ErrIntegrityViolation
 	}
 	if err := hRows.Err(); err != nil {
 		return ledger.AuditReceipt{}, err
@@ -142,18 +168,24 @@ func (s *Store) VerifyIntegrity(ctx context.Context, tenantID string) (ledger.Au
 	if err != nil {
 		return ledger.AuditReceipt{}, err
 	}
-	defer aRows.Close()
+	var acctErr error
 	for aRows.Next() {
 		var acctID, curr string
 		var nSide ledger.NormalSide
 		var nonNeg bool
 		var pDeb, pCred, pendDeb, pendCred int64
-		if err := aRows.Scan(&acctID, &curr, &nSide, &nonNeg, &pDeb, &pCred, &pendDeb, &pendCred); err != nil {
-			return ledger.AuditReceipt{}, err
+		if sErr := aRows.Scan(&acctID, &curr, &nSide, &nonNeg, &pDeb, &pCred, &pendDeb, &pendCred); sErr != nil {
+			aRows.Close()
+			return ledger.AuditReceipt{}, sErr
 		}
-		if err := auditor.FeedAccount(acctID, curr, nSide, nonNeg, pDeb, pCred, pendDeb, pendCred); err != nil {
-			return auditor.Receipt(), ledger.ErrIntegrityViolation
+		if fErr := auditor.FeedAccount(acctID, curr, nSide, nonNeg, pDeb, pCred, pendDeb, pendCred); fErr != nil {
+			acctErr = fErr
+			break
 		}
+	}
+	aRows.Close()
+	if acctErr != nil {
+		return auditor.Receipt(), ledger.ErrIntegrityViolation
 	}
 	if err := aRows.Err(); err != nil {
 		return ledger.AuditReceipt{}, err

@@ -14,11 +14,19 @@ type simTx struct {
 	pool        *Pool
 	working     *dbState
 	addedIdems  map[string]idemRec
+	openRows    *simRows
 	txSeq       uint64
 	closed      bool
 	readOnly    bool
 	bypass40001 bool
 	lockStage   int // 1=accounts, 2=holds, 3=tenant_heads
+}
+
+func (t *simTx) checkConnNotBusy() error {
+	if t.openRows != nil && !t.openRows.closed {
+		return fmt.Errorf("conn busy")
+	}
+	return nil
 }
 
 func key2(a, b string) string { return a + "\x00" + b }
@@ -74,6 +82,9 @@ func normalizeSQL(s string) string {
 
 func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.CommandTag, error) {
 	if err := ctx.Err(); err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	if err := t.checkConnNotBusy(); err != nil {
 		return pgconn.CommandTag{}, err
 	}
 	norm := normalizeSQL(sqlStr)
@@ -191,7 +202,8 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 		return pgconn.NewCommandTag("INSERT 0 1"), nil
 
 	case strings.HasPrefix(norm, "update ledger_postings"), strings.HasPrefix(norm, "delete from ledger_postings"),
-		strings.HasPrefix(norm, "update journal_entries"), strings.HasPrefix(norm, "delete from journal_entries"):
+		strings.HasPrefix(norm, "update journal_entries"), strings.HasPrefix(norm, "delete from journal_entries"),
+		strings.HasPrefix(norm, "truncate"):
 		if t.working.triggersEnabled {
 			return pgconn.CommandTag{}, pgImmutableViolation("ledger table is append-only")
 		}
@@ -201,13 +213,8 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 }
 
 func enforceSortedIDs(ids []string) error {
-	for i := 1; i < len(ids); i++ {
-		if ids[i-1] >= ids[i] {
-			return pgDeadlockDetected(fmt.Sprintf("non-canonical account lock order: %v", ids))
-		}
-	}
-	if !slices.IsSorted(ids) {
-		return pgDeadlockDetected("unsorted account lock slice")
+	if !slices.IsSorted(ids) || len(slices.Compact(append([]string(nil), ids...))) != len(ids) {
+		return pgDeadlockDetected(fmt.Sprintf("non-canonical account lock order: %v", ids))
 	}
 	return nil
 }

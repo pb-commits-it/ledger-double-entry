@@ -50,6 +50,8 @@ type Report struct {
 	ExpiredHoldsSwept      int            `json:"expired_holds_swept"`
 	OverdraftRejections    int64          `json:"overdraft_rejections"`
 	IdempotentReplays      int64          `json:"idempotent_replays"`
+	ScheduledReplays       int64          `json:"scheduled_replays"`
+	CrashRecoveryReplays   int64          `json:"crash_recovery_replays"`
 	NetworkRetries         int64          `json:"network_retries"`
 	OverdraftsLeaked       int            `json:"overdrafts_leaked"`
 	DuplicatePostings      int            `json:"duplicate_postings"`
