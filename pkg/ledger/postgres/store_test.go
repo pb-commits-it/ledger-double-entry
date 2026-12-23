@@ -73,42 +73,45 @@ func TestPostgresConformanceAnd40001Retry(t *testing.T) {
 		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
 	}
 
-	// B3 regression check: 16 concurrent PlaceHold calls with the SAME Idempotency-Key and empty
-	// HoldID must return 1 fresh creation (Replayed=false) and 15 replays (Replayed=true), 0 errors.
+	// B3 regression check: across 10 warmed rounds of 16 concurrent PlaceHold calls with the SAME
+	// Idempotency-Key and empty HoldID, each round must return 1 created and 15 replays (0 errors).
 	exp := time.Now().UTC().Add(20 * time.Minute)
-	var createdSame, replayedSame atomic.Int32
-	var wgSame sync.WaitGroup
-	startSame := make(chan struct{})
-	for i := 0; i < 16; i++ {
-		wgSame.Add(1)
-		go func() {
-			defer wgSame.Done()
-			<-startSame
-			h, err := s.PlaceHold(ctx, ledger.HoldCommand{
-				TenantID:        tenant,
-				IdempotencyKey:  "same-hold-idem-key",
-				DebitAccountID:  "acct_z_treasury",
-				CreditAccountID: "acct_a_alice",
-				Currency:        "USD",
-				AmountMinor:     25,
-				ExpiresAt:       exp,
-			})
-			if err != nil {
-				t.Errorf("concurrent same-key PlaceHold failed: %v", err)
-				return
-			}
-			if h.Replayed {
-				replayedSame.Add(1)
-			} else {
-				createdSame.Add(1)
-			}
-		}()
-	}
-	close(startSame)
-	wgSame.Wait()
-	if createdSame.Load() != 1 || replayedSame.Load() != 15 {
-		t.Fatalf("expected 1 created and 15 replayed on concurrent PlaceHold, got created=%d replayed=%d",
-			createdSame.Load(), replayedSame.Load())
+	for round := 0; round < 10; round++ {
+		var createdSame, replayedSame atomic.Int32
+		var wgSame sync.WaitGroup
+		startSame := make(chan struct{})
+		idemKey := fmt.Sprintf("same-hold-idem-key-%02d", round)
+		for i := 0; i < 16; i++ {
+			wgSame.Add(1)
+			go func() {
+				defer wgSame.Done()
+				<-startSame
+				h, err := s.PlaceHold(ctx, ledger.HoldCommand{
+					TenantID:        tenant,
+					IdempotencyKey:  idemKey,
+					DebitAccountID:  "acct_z_treasury",
+					CreditAccountID: "acct_a_alice",
+					Currency:        "USD",
+					AmountMinor:     25,
+					ExpiresAt:       exp,
+				})
+				if err != nil {
+					t.Errorf("round %d concurrent same-key PlaceHold failed: %v", round, err)
+					return
+				}
+				if h.Replayed {
+					replayedSame.Add(1)
+				} else {
+					createdSame.Add(1)
+				}
+			}()
+		}
+		close(startSame)
+		wgSame.Wait()
+		if createdSame.Load() != 1 || replayedSame.Load() != 15 {
+			t.Fatalf("round %d: expected 1 created and 15 replayed on concurrent PlaceHold, got created=%d replayed=%d",
+				round, createdSame.Load(), replayedSame.Load())
+		}
 	}
 
 	// Verify pending inflow ($0.25) did not inflate Alice's spendable available balance ($100.00).

@@ -28,5 +28,5 @@ jobs:
           DATABASE_URL: "postgres://postgres:testpassword@127.0.0.1:5432/postgres?sslmode=disable"
         run: |
           go test -race -count=1 ./...
-          go run ./cmd/ledgerctl chaos-bench --driver sqlite --txns 100000 --workers 32 --sigkill-cycles 10
+          go run ./cmd/ledgerctl chaos-bench --driver sqlite --txns 100000 --workers 32 --sigkill-cycles 15
           go run ./cmd/ledgerctl chaos-bench --driver postgres --txns 100000 --workers 32 --sigkill-cycles 10

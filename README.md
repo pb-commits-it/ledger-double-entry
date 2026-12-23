@@ -1,15 +1,19 @@
 # ledger-double-entry
 
-Crash-safe double-entry accounting, two-phase authorization holds, and SHA-256 hash-chained journal engine in pure Go (`CGO_ENABLED=0`), backed by SQLite WAL (`modernc.org/sqlite`) and PostgreSQL `14+` (`pgx/v5`, verified on PostgreSQL `17` in CI and live PostgreSQL `18.6` locally).
+Double-entry accounting, two-phase authorization holds, and SHA-256 hash-chained journal engine in pure Go (`CGO_ENABLED=0`, `go.mod` `1.24`), backed by SQLite WAL (`modernc.org/sqlite`) and PostgreSQL (`pgx/v5`; SQL schema targets PostgreSQL `14+` primitives, tested in automated suites on **PostgreSQL `17` in GitHub Actions CI (`go 1.24.x`)** and **PostgreSQL `18.6` locally (`go1.26.5`)**).
+
+> **Scope, Authentication & Failure-Model Boundaries:**
+> - **Unauthenticated local loopback engine:** `ledgerd` is a local library and loopback HTTP/JSON daemon (`127.0.0.1` by default, requiring `--allow-non-loopback` to bind elsewhere). It has **no built-in authentication**, and it is **not hardened or benchmarked for direct internet or production exposure**. `tenant_id` is a data-partitioning namespace rather than an authentication or authorization boundary; callers deploying `ledgerd` beyond single-user loopback must place authentication, access control, and TLS termination in front of it.
+> - **Process-crash (`SIGKILL`) safety:** "Crash-safe" in this repository means **surviving `SIGKILL` of the `ledgerd` server process** mid-transaction across tested SQLite WAL and PostgreSQL workloads. It **does not claim protection against un-fsynced host power loss, faulty storage firmware, or full-disk I/O errors**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ledger-double-entry-plate-dark.svg">
-  <img alt="ledger-double-entry engineering plate showing write-path invariants and dual SQLite/PostgreSQL 100,000-operation SIGKILL chaos traces" src="assets/ledger-double-entry-plate.svg" width="100%">
+  <img alt="ledger-double-entry engineering plate showing write-path invariants and two 100,000-operation SIGKILL chaos runs (25 SIGKILLs total)" src="assets/ledger-double-entry-plate.svg" width="100%">
 </picture>
 
 ## Why This Exists
 
-Most application ledgers fail under concurrency or process crashes in one of six ways:
+Most application ledgers fail under concurrency or server process crashes in one of six ways:
 
 1. **Floating-point representation drift:** Storing or decoding monetary amounts through IEEE-754 `float64` silently loses exactness on fractional minor units. Every amount in `ledger-double-entry` is a signed 64-bit integer minor unit (`int64`, e.g. cents or satoshis) guarded by `CheckedAddInt64` / `CheckedSubInt64` overflow checks, and `ledgerd` decodes JSON with `UseNumber()` so fractional or scientific-notation numbers (`12.5`, `1e2`) are rejected with `400 Bad Request` at the wire boundary.
 2. **Concurrent pending-hold over-allocation & partial-capture leaks:** Checking available balance outside the write lock allows 20 parallel `$60` holds against a `$100` wallet to pass simultaneously; capturing `$45` of a `$60` hold without releasing the remaining `$15` permanently strands funds in `pending`. Each account maintains four non-negative integer buckets (`posted_debits`, `posted_credits`, `pending_debits`, `pending_credits`), derives `Available = PostedNormal - PendingOutflow` (never counting pending inflows as spendable prior to capture), clamps expiry sweeps to wall-clock `now`, and releases `100%` of `held_amount` on partial capture, void, or deterministic expiry sweep.
@@ -23,23 +27,23 @@ Most application ledgers fail under concurrency or process crashes in one of six
 ```text
 ledger-double-entry/
 ├── api/openapi.yaml              # OpenAPI 3.1.0 HTTP/JSON wire specification
-├── assets/                       # Light & dark engineering plates generated from measured chaos JSON
-├── benchmarks/                   # Recorded 100,000-op SIGKILL chaos artifacts (SQLite WAL & PostgreSQL)
+├── assets/                       # Light & dark engineering plates + SIL OFL 1.1 font notices (FONTS.md)
+├── benchmarks/                   # Recorded 100,000-op SIGKILL chaos artifacts (SQLite WAL & PostgreSQL 18.6)
 ├── cmd/
-│   ├── ledgerd/main.go           # Loopback-first (127.0.0.1) HTTP/JSON server (/v1/accounts, /transfers, /holds, /audit/verify)
+│   ├── ledgerd/main.go           # Loopback-first (127.0.0.1) unauthenticated HTTP/JSON server
 │   └── ledgerctl/                # CLI: migrate | verify-chain | trial-balance | chaos-bench
 ├── pkg/
 │   ├── ledger/                   # Engine contract, overflow-checked int64 math, canonical validation, streaming SHA-256 auditor
 │   │   ├── sqlite/               # Pure-Go modernc.org/sqlite WAL store (BEGIN IMMEDIATE + append-only triggers)
-│   │   └── postgres/             # pgx/v5 PostgreSQL 14+ store (COLLATE "C" FOR UPDATE + 40001 retry)
+│   │   └── postgres/             # pgx/v5 PostgreSQL store (14+ SQL primitives; tested on PG 17 & 18.6)
 │   ├── httpapi/                  # Loopback Host/CSRF guards, strict JSON codec (<= 1 MiB, UseNumber), and handlers
 │   └── chaos/                    # Real ledgerd subprocess SIGKILL supervisor and ground-truth conservation verifier
 └── tests/                        # Holds lifecycle, 64-goroutine deadlock symmetry, tamper detection, HTTP/CLI, and SIGKILL tests
 ```
 
-## Measured `100,000`-Operation `SIGKILL` Chaos Results (SQLite WAL & Live PostgreSQL)
+## Measured Two `100,000`-Operation `SIGKILL` Chaos Runs (`25` `SIGKILL`s Total)
 
-Recorded on `go1.26.5 darwin/arm64` (`CGO_ENABLED=0`) driving a live `ledgerd` child process over loopback HTTP/1.1 keep-alive (`32` concurrent workers across `64` guarded `enforce_non_negative = true` wallets) while killing `ledgerd` mid-flight with `SIGKILL` (`benchmarks/sqlite-100k-sigkill.json` and `benchmarks/postgres-100k-sigkill.json`):
+Two separate `100,000`-operation runs (`25` `SIGKILL`s total) recorded locally on `go1.26.5 darwin/arm64` (`CGO_ENABLED=0`) driving a live `ledgerd` child process over loopback HTTP/1.1 keep-alive (`32` concurrent workers across `64` guarded `enforce_non_negative = true` wallets) while killing `ledgerd` mid-flight with `SIGKILL` (`benchmarks/sqlite-100k-sigkill.json` and `benchmarks/postgres-100k-sigkill.json`). GitHub Actions CI (`ubuntu-24.04`, `go 1.24.x`) executes `go test -race -count=1 ./...` plus both `100,000`-operation `SIGKILL` suites (`--sigkill-cycles 15` on SQLite WAL, `--sigkill-cycles 10` on `postgres:17-alpine`) on every push:
 
 | Metric | SQLite WAL (`15` `SIGKILL`s) | Live PostgreSQL `18.6` (`10` `SIGKILL`s) |
 |---|---|---|
@@ -47,11 +51,13 @@ Recorded on `go1.26.5 darwin/arm64` (`CGO_ENABLED=0`) driving a live `ledgerd` c
 | Sustained / Peak window throughput | `3,423 ops/s` / `5,393 ops/s` (`2,742–5,393 ops/s` across `20` windows) | `1,272 ops/s` / `2,540 ops/s` (`758–2,540 ops/s` across `20` windows) |
 | Client latency (`p50` / `p95` / `p99`) | `7.7 ms` / `17.6 ms` / `21.9 ms` | `16.6 ms` / `72.8 ms` / `138.3 ms` |
 | Live `SIGKILL` recovery (`median` / `max`) | `15` kills (`14 ms` median / `16 ms` max) | `10` kills (`34 ms` median / `80 ms` max) |
-| Operation mix | `83,000` transfers · `8,000` partial captures · `2,500` voids · `2,500` swept TTL · `4,000` `422` | `83,000` transfers · `8,000` partial captures · `2,500` voids · `2,500` swept TTL · `4,000` `422` |
-| Idempotent replays (`scheduled` + `mid-SIGKILL`) | `3,336` (`3,334` scheduled + `2` crash-recovery replays) | `3,337` (`3,334` scheduled + `3` crash-recovery replays) |
+| Recorded operation mix | `83,000` transfers · `8,000` partial captures · `2,500` voids · `2,500` swept TTL · `4,000` `422` | `83,000` transfers · `8,000` partial captures · `2,500` voids · `2,500` swept TTL · `4,000` `422` |
+| Idempotent replays (`scheduled` + `recorded mid-SIGKILL`) | `3,336` (`3,334` scheduled + `2` recorded mid-`SIGKILL` replays) | `3,337` (`3,334` scheduled + `3` recorded mid-`SIGKILL` replays) |
 | Dropped-socket HTTP retries | `1,944` | `2,831` |
 | Hash-chained journal entries (`head_seq`) | `96,001` (`1cd78736c46f...561c`) | `96,001` (`d207274eb998...e64d`) |
 | **Overdrafts / Duplicates / Broken hashes / Drift** | **`0` / `0` / `0` / `0 cents ($0.00)`** | **`0` / `0` / `0` / `0 cents ($0.00)`** |
+
+- **Benchmark counter notes:** `crash_recovery_replays` (`2` on SQLite, `3` on PostgreSQL `18.6`) are properties of those specific recorded runs—counting how many `SIGKILL`s landed inside the microsecond post-commit / pre-response window—rather than deterministic constants (reruns may observe `0`, `1`, or more depending on OS scheduling). `expired_holds_swept: 2,500` is the recorded outcome for the `2,500` short-TTL holds scheduled in each `100,000`-op run, drained at the end of the run (`SweepUntilDrained`).
 
 ### Trade-offs & What Did Not Work
 
@@ -64,7 +70,7 @@ Recorded on `go1.26.5 darwin/arm64` (`CGO_ENABLED=0`) driving a live `ledgerd` c
 # 1. Run unit, -race, tamper-detection, CSRF/Host, and 64-goroutine deadlock-symmetry suites
 go test -race -count=1 ./...
 
-# 2. Reproduce the 100,000-operation SIGKILL chaos suites
+# 2. Reproduce the two 100,000-operation SIGKILL chaos suites
 go run ./cmd/ledgerctl chaos-bench --driver sqlite --txns 100000 --workers 32 --sigkill-cycles 15
 DATABASE_URL="postgres://postgres:testpassword@127.0.0.1:5432/postgres?sslmode=disable" \
   go run ./cmd/ledgerctl chaos-bench --driver postgres --txns 100000 --workers 32 --sigkill-cycles 10
@@ -90,4 +96,4 @@ go run ./cmd/ledgerctl verify-chain --driver sqlite --dsn ./ledger.db --tenant d
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Embedded figure typefaces (`Instrument Serif`, `Inter Tight`, `IBM Plex Mono`) in `assets/*.svg` are licensed under the SIL Open Font License 1.1 — see [assets/FONTS.md](assets/FONTS.md).

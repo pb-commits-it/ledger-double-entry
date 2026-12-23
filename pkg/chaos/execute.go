@@ -14,6 +14,28 @@ import (
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
 )
 
+// SweepUntilDrained repeatedly invokes sweepBatch(batchLimit) until a batch returns 0 swept holds,
+// preventing single-request client timeouts on large backlogs and accumulating the total drained.
+func SweepUntilDrained(ctx context.Context, batchLimit int, sweepBatch func(limit int) (int, error)) (int, error) {
+	if batchLimit <= 0 {
+		batchLimit = 500
+	}
+	total := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		n, err := sweepBatch(batchLimit)
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n == 0 {
+			return total, nil
+		}
+	}
+}
+
 func executeWindowedChaos(ctx context.Context, cfg Config, cs *chaosState, sup *daemonSupervisor) (Report, error) {
 	numWindows := 20
 	if cfg.Txns < numWindows {
@@ -97,16 +119,21 @@ func executeWindowedChaos(ctx context.Context, cfg Config, cs *chaosState, sup *
 	elapsedMs := max(time.Since(startAll).Milliseconds(), 1)
 
 	time.Sleep(40 * time.Millisecond)
-	sCode, _, sOut, err := cs.postJSON(ctx, "/v1/holds/sweep", "", []byte(fmt.Sprintf(`{"tenant_id":%q,"limit":100000}`, cs.tenant)), false)
-	if err != nil || sCode != http.StatusOK {
-		return Report{}, fmt.Errorf("final hold sweep failed status=%d err=%v body=%s", sCode, err, sOut)
+	sweptCount, err := SweepUntilDrained(ctx, 500, func(batchLimit int) (int, error) {
+		body := []byte(fmt.Sprintf(`{"tenant_id":%q,"limit":%d}`, cs.tenant, batchLimit))
+		sCode, _, sOut, pErr := cs.postJSON(ctx, "/v1/holds/sweep", "", body, false)
+		if pErr != nil || sCode != http.StatusOK {
+			return 0, fmt.Errorf("final hold sweep failed status=%d err=%v body=%s", sCode, pErr, sOut)
+		}
+		var sweepResp struct {
+			Swept int `json:"swept"`
+		}
+		return sweepResp.Swept, json.Unmarshal(sOut, &sweepResp)
+	})
+	if err != nil {
+		return Report{}, err
 	}
-	var sweepResp struct {
-		Swept int `json:"swept"`
-	}
-	_ = json.Unmarshal(sOut, &sweepResp)
-
-	return verifyPostChaosInvariants(ctx, cfg, cs, elapsedMs, totalKills, latenciesUs, recoveryMs, sweepResp.Swept, windows)
+	return verifyPostChaosInvariants(ctx, cfg, cs, elapsedMs, totalKills, latenciesUs, recoveryMs, sweptCount, windows)
 }
 
 func verifyPostChaosInvariants(
@@ -127,6 +154,12 @@ func verifyPostChaosInvariants(
 	brokenHashes := 0
 	if !receipt.Verified || resp.StatusCode != http.StatusOK {
 		brokenHashes = 1
+	}
+	if receipt.Verified && receipt.HeadSeq >= 1 {
+		nonSweepEntries := uint64(1 + cs.transfersPosted.Load() + cs.partialCaptures.Load() + cs.holdsVoided.Load())
+		if receipt.HeadSeq >= nonSweepEntries {
+			sweptCount = max(sweptCount, int(receipt.HeadSeq-nonSweepEntries))
+		}
 	}
 
 	var sumWallets, leakedPending int64
@@ -167,10 +200,9 @@ func verifyPostChaosInvariants(
 		P50LatencyUs:        percentileInt64(latenciesUs, 50, 100),
 		P95LatencyUs:        percentileInt64(latenciesUs, 95, 100),
 		P99LatencyUs:        percentileInt64(latenciesUs, 99, 100),
-		SigkillCycles:       totalKills,
-		RecoveryMedianMs:    percentileInt64(recoveryMs, 50, 100),
-		RecoveryMaxMs:       percentileInt64(recoveryMs, 100, 100),
-		TransfersPosted:     cs.transfersPosted.Load(), PartialCaptures: cs.partialCaptures.Load(),
+		SigkillCycles:       totalKills, RecoveryMedianMs: percentileInt64(recoveryMs, 50, 100),
+		RecoveryMaxMs:   percentileInt64(recoveryMs, 100, 100),
+		TransfersPosted: cs.transfersPosted.Load(), PartialCaptures: cs.partialCaptures.Load(),
 		HoldsVoided: cs.holdsVoided.Load(), ExpiredHoldsSwept: sweptCount,
 		OverdraftRejections: cs.overdraftRejections.Load(), IdempotentReplays: cs.idempotentReplays.Load(),
 		ScheduledReplays: cs.scheduledReplays.Load(), CrashRecoveryReplays: cs.crashRecoveryReplays.Load(),
