@@ -66,6 +66,24 @@ func (t *simTx) Query(ctx context.Context, sqlStr string, args ...any) (pgx.Rows
 	case strings.Contains(norm, "from journal_entries e left join ledger_postings p"):
 		return t.queryJoinedEntries(args[0].(string))
 
+	case strings.Contains(norm, "from fx_conversions where tenant_id = $1"):
+		tID := args[0].(string)
+		list := append([]fxConvRec(nil), t.working.fxConversions[tID]...)
+		slices.SortFunc(list, func(a, b fxConvRec) int { return cmp.Compare(a.sourceEntrySeq, b.sourceEntrySeq) })
+		out := make([][]any, len(list))
+		for i, r := range list {
+			out[i] = []any{
+				r.conversionID, r.idemKey, r.sourceEntrySeq, r.destEntrySeq,
+				r.sourceAccountID, r.sourceClearingAccountID, r.feeAccountID,
+				r.destClearingAccountID, r.destAccountID, r.roundingAccountID,
+				r.sourceCurrency, r.destCurrency,
+				r.sourceAmountMinor, r.feeMinor, r.netSourceMinor,
+				r.baseDestMinor, r.roundingDeltaMinor, r.destAmountMinor,
+				r.rateNum, r.rateDen, r.remainderNum, r.roundingMode, r.committedNs,
+			}
+		}
+		return t.trackRows(out)
+
 	case strings.Contains(norm, "from holds where tenant_id = $1 and status = $2"):
 		tID, st := args[0].(string), args[1].(string)
 		var out [][]any

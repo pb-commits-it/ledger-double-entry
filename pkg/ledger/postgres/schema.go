@@ -89,6 +89,37 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     PRIMARY KEY (tenant_id, idem_key)
 );
 
+CREATE TABLE IF NOT EXISTS fx_conversions (
+    tenant_id                  TEXT NOT NULL,
+    conversion_id              TEXT NOT NULL,
+    idempotency_key            TEXT NOT NULL,
+    source_entry_seq           BIGINT NOT NULL CHECK (source_entry_seq >= 1),
+    dest_entry_seq             BIGINT NOT NULL CHECK (dest_entry_seq = source_entry_seq + 1),
+    source_account_id          TEXT NOT NULL,
+    source_clearing_account_id TEXT NOT NULL,
+    fee_account_id             TEXT NOT NULL DEFAULT '',
+    dest_clearing_account_id   TEXT NOT NULL,
+    dest_account_id            TEXT NOT NULL,
+    rounding_account_id        TEXT NOT NULL,
+    source_currency            TEXT NOT NULL,
+    dest_currency              TEXT NOT NULL CHECK (source_currency <> dest_currency),
+    source_amount_minor        BIGINT NOT NULL CHECK (source_amount_minor > 0),
+    fee_minor                  BIGINT NOT NULL CHECK (fee_minor >= 0 AND fee_minor < source_amount_minor),
+    net_source_minor           BIGINT NOT NULL CHECK (net_source_minor = source_amount_minor - fee_minor),
+    base_dest_minor            BIGINT NOT NULL CHECK (base_dest_minor >= 0),
+    rounding_delta_minor       BIGINT NOT NULL CHECK (rounding_delta_minor IN (0, 1)),
+    dest_amount_minor          BIGINT NOT NULL CHECK (dest_amount_minor = base_dest_minor + rounding_delta_minor AND dest_amount_minor > 0),
+    rate_num                   BIGINT NOT NULL CHECK (rate_num > 0),
+    rate_den                   BIGINT NOT NULL CHECK (rate_den > 0),
+    remainder_num              BIGINT NOT NULL CHECK (remainder_num >= 0 AND remainder_num < rate_den),
+    rounding_mode              TEXT NOT NULL CHECK (rounding_mode IN ('floor', 'ceil', 'half_even')),
+    committed_ns               BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id, conversion_id),
+    UNIQUE (tenant_id, idempotency_key),
+    FOREIGN KEY (tenant_id, source_entry_seq) REFERENCES journal_entries(tenant_id, seq),
+    FOREIGN KEY (tenant_id, dest_entry_seq) REFERENCES journal_entries(tenant_id, seq)
+);
+
 CREATE OR REPLACE FUNCTION ledger_prevent_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -117,5 +148,15 @@ FOR EACH ROW EXECUTE FUNCTION ledger_prevent_mutation();
 DROP TRIGGER IF EXISTS trg_ledger_postings_no_truncate ON ledger_postings;
 CREATE TRIGGER trg_ledger_postings_no_truncate
 BEFORE TRUNCATE ON ledger_postings
+FOR EACH STATEMENT EXECUTE FUNCTION ledger_prevent_mutation();
+
+DROP TRIGGER IF EXISTS trg_fx_conversions_immutable ON fx_conversions;
+CREATE TRIGGER trg_fx_conversions_immutable
+BEFORE UPDATE OR DELETE ON fx_conversions
+FOR EACH ROW EXECUTE FUNCTION ledger_prevent_mutation();
+
+DROP TRIGGER IF EXISTS trg_fx_conversions_no_truncate ON fx_conversions;
+CREATE TRIGGER trg_fx_conversions_no_truncate
+BEFORE TRUNCATE ON fx_conversions
 FOR EACH STATEMENT EXECUTE FUNCTION ledger_prevent_mutation();
 `

@@ -174,6 +174,52 @@ func NewHandlerWithOptions(eng ledger.Engine, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]int{"swept": swept})
 	})
 
+	mux.HandleFunc("POST /v1/fx/convert", func(w http.ResponseWriter, r *http.Request) {
+		fxEng, ok := eng.(ledger.FXEngine)
+		if !ok {
+			writeDomainError(w, ledger.ErrNotImplemented)
+			return
+		}
+		var req fxConvertReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		idemKey, ok := resolveIdempotencyKey(w, r, req.IdempotencyKey)
+		if !ok {
+			return
+		}
+		conv, err := fxEng.ConvertFX(r.Context(), ledger.FXConvertCommand{
+			TenantID:                req.TenantID,
+			IdempotencyKey:          idemKey,
+			SourceAccountID:         req.SourceAccountID,
+			SourceClearingAccountID: req.SourceClearingAccountID,
+			FeeAccountID:            req.FeeAccountID,
+			DestClearingAccountID:   req.DestClearingAccountID,
+			DestAccountID:           req.DestAccountID,
+			RoundingAccountID:       req.RoundingAccountID,
+			SourceCurrency:          req.SourceCurrency,
+			DestCurrency:            req.DestCurrency,
+			SourceAmountMinor:       req.SourceAmountMinor,
+			FeeMinor:                req.FeeMinor,
+			RateNum:                 req.RateNum,
+			RateDen:                 req.RateDen,
+			RoundingMode:            req.RoundingMode,
+			MetadataJSON:            req.Metadata,
+		})
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		status := http.StatusCreated
+		if conv.Replayed {
+			status = http.StatusOK
+			w.Header().Set("X-Idempotent-Replay", "true")
+		} else {
+			w.Header().Set("X-Idempotent-Replay", "false")
+		}
+		writeJSON(w, status, conv)
+	})
+
 	mux.HandleFunc("GET /v1/audit/verify", func(w http.ResponseWriter, r *http.Request) {
 		receipt, err := eng.VerifyIntegrity(r.Context(), resolveTenantQuery(r))
 		if errors.Is(err, ledger.ErrIntegrityViolation) {

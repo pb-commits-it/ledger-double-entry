@@ -40,13 +40,12 @@ func checkIdempotentJournal(ctx context.Context, q rowQuerier, tenantID, idemKey
 	return entry, true, nil
 }
 
-func appendJournalEntrySQLite(
+func appendJournalEntryCoreSQLite(
 	ctx context.Context,
 	conn *sql.Conn,
 	tenantID, entryType, idemKey, holdID, currency string,
 	legs []ledger.Leg,
 	metadataJSON []byte,
-	reqHash [32]byte,
 ) (ledger.JournalEntry, error) {
 	var lastSeq int64
 	var prevHashBytes []byte
@@ -95,7 +94,7 @@ func appendJournalEntrySQLite(
 	if legs == nil {
 		legs = []ledger.Leg{}
 	}
-	entry := ledger.JournalEntry{
+	return ledger.JournalEntry{
 		EntryID:        entryID,
 		TenantID:       tenantID,
 		Seq:            nextSeq,
@@ -109,8 +108,21 @@ func appendJournalEntrySQLite(
 		EntryHash:      hex.EncodeToString(entryHash[:]),
 		CommittedAt:    time.Unix(0, nowNs).UTC(),
 		Replayed:       false,
-	}
+	}, nil
+}
 
+func appendJournalEntrySQLite(
+	ctx context.Context,
+	conn *sql.Conn,
+	tenantID, entryType, idemKey, holdID, currency string,
+	legs []ledger.Leg,
+	metadataJSON []byte,
+	reqHash [32]byte,
+) (ledger.JournalEntry, error) {
+	entry, err := appendJournalEntryCoreSQLite(ctx, conn, tenantID, entryType, idemKey, holdID, currency, legs, metadataJSON)
+	if err != nil {
+		return ledger.JournalEntry{}, err
+	}
 	respBytes, err := json.Marshal(entry)
 	if err != nil {
 		return ledger.JournalEntry{}, err
@@ -118,7 +130,7 @@ func appendJournalEntrySQLite(
 	if _, err := conn.ExecContext(ctx,
 		`INSERT INTO idempotency_keys (tenant_id, idem_key, op_type, request_hash, response_json, created_ns)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
-		tenantID, idemKey, entryType, reqHash[:], string(respBytes), nowNs,
+		tenantID, idemKey, entryType, reqHash[:], string(respBytes), entry.CommittedAt.UnixNano(),
 	); err != nil {
 		return ledger.JournalEntry{}, err
 	}

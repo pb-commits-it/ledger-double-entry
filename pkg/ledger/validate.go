@@ -76,6 +76,47 @@ func NormalizeMetadataJSON(raw []byte) ([]byte, error) {
 	return canonical, nil
 }
 
+// RejectReservedMetadataKeys rejects user-supplied metadata objects containing top-level keys
+// reserved for ledger-managed cryptographic records.
+func RejectReservedMetadataKeys(canonicalJSON []byte) error {
+	trimmed := bytes.TrimSpace(canonicalJSON)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return fmt.Errorf("%w: malformed metadata JSON object: %v", ErrInvalidInput, err)
+	}
+	for _, reserved := range []string{"_fx", "_effective_at"} {
+		if _, exists := obj[reserved]; exists {
+			return fmt.Errorf("%w: metadata key %q is reserved", ErrInvalidInput, reserved)
+		}
+	}
+	return nil
+}
+
+// ParseMetadataObject validates that raw JSON metadata is a JSON object (defaulting empty or
+// null inputs to an empty object) using UseNumber so numeric values never pass through float64.
+func ParseMetadataObject(raw []byte) (map[string]any, []byte, error) {
+	canonical, err := NormalizeMetadataJSON(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(canonical) == 0 || canonical[0] != '{' {
+		return nil, nil, fmt.Errorf("%w: metadata must be a JSON object", ErrInvalidInput)
+	}
+	dec := json.NewDecoder(bytes.NewReader(canonical))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil, nil, fmt.Errorf("%w: metadata must be a JSON object: %v", ErrInvalidInput, err)
+	}
+	if obj == nil {
+		obj = map[string]any{}
+	}
+	return obj, canonical, nil
+}
+
 func ValidateCreateAccount(req CreateAccountReq) (CreateAccountReq, error) {
 	var err error
 	if req.TenantID, err = ValidateIdentifier(req.TenantID, "tenant_id"); err != nil {
@@ -117,6 +158,9 @@ func ValidatePostCommand(cmd PostCommand) (PostCommand, map[string][2]int64, err
 		return PostCommand{}, nil, err
 	}
 	if cmd.MetadataJSON, err = NormalizeMetadataJSON(cmd.MetadataJSON); err != nil {
+		return PostCommand{}, nil, err
+	}
+	if err := RejectReservedMetadataKeys(cmd.MetadataJSON); err != nil {
 		return PostCommand{}, nil, err
 	}
 	if len(cmd.Legs) < 2 {

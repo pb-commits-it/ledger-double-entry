@@ -59,7 +59,65 @@ func (t *simTx) execInsertHold(args []any) (pgconn.CommandTag, error) {
 	return pgconn.NewCommandTag("INSERT 0 1"), nil
 }
 
+func (t *simTx) execInsertFXConversion(args []any) (pgconn.CommandTag, error) {
+	tID, convID, idem := args[0].(string), args[1].(string), args[2].(string)
+	for _, existing := range t.working.fxConversions[tID] {
+		if existing.conversionID == convID {
+			return pgconn.CommandTag{}, pgUniqueViolation("fx_conversions_pkey")
+		}
+		if existing.idemKey == idem {
+			return pgconn.CommandTag{}, pgUniqueViolation("fx_conversions_tenant_id_idempotency_key_key")
+		}
+	}
+	t.working.fxConversions[tID] = append(t.working.fxConversions[tID], fxConvRec{
+		tenantID:                tID,
+		conversionID:            convID,
+		idemKey:                 idem,
+		sourceEntrySeq:          args[3].(int64),
+		destEntrySeq:            args[4].(int64),
+		sourceAccountID:         args[5].(string),
+		sourceClearingAccountID: args[6].(string),
+		feeAccountID:            args[7].(string),
+		destClearingAccountID:   args[8].(string),
+		destAccountID:           args[9].(string),
+		roundingAccountID:       args[10].(string),
+		sourceCurrency:          args[11].(string),
+		destCurrency:            args[12].(string),
+		sourceAmountMinor:       args[13].(int64),
+		feeMinor:                args[14].(int64),
+		netSourceMinor:          args[15].(int64),
+		baseDestMinor:           args[16].(int64),
+		roundingDeltaMinor:      args[17].(int64),
+		destAmountMinor:         args[18].(int64),
+		rateNum:                 args[19].(int64),
+		rateDen:                 args[20].(int64),
+		remainderNum:            args[21].(int64),
+		roundingMode:            args[22].(string),
+		committedNs:             args[23].(int64),
+	})
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+
 func (t *simTx) execTamperOnly(norm string, args []any) (pgconn.CommandTag, error) {
+	if strings.HasPrefix(norm, "update fx_conversions set fee_minor = $1, net_source_minor = $2, rate_den = $3 where tenant_id = $4 and conversion_id = $5") {
+		tID, convID := args[3].(string), args[4].(string)
+		list := t.working.fxConversions[tID]
+		for i := range list {
+			if list[i].conversionID == convID {
+				list[i].feeMinor = args[0].(int64)
+				list[i].netSourceMinor = args[1].(int64)
+				list[i].rateDen = args[2].(int64)
+			}
+		}
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	}
+	if strings.HasPrefix(norm, "delete from fx_conversions where tenant_id = $1 and conversion_id = $2") {
+		tID, convID := args[0].(string), args[1].(string)
+		t.working.fxConversions[tID] = slices.DeleteFunc(t.working.fxConversions[tID], func(r fxConvRec) bool {
+			return r.conversionID == convID
+		})
+		return pgconn.NewCommandTag("DELETE 1"), nil
+	}
 	if strings.HasPrefix(norm, "update ledger_postings set amount_minor = $1 where tenant_id = $2 and entry_seq = $3 and leg_index = $4") {
 		tID := args[1].(string)
 		seq, idx := args[2].(int64), args[3].(int)

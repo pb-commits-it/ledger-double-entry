@@ -127,6 +127,54 @@ func (s *Store) VerifyIntegrity(ctx context.Context, tenantID string) (ledger.Au
 		return auditor.Receipt(), ledger.ErrIntegrityViolation
 	}
 
+	fxRows, err := roTx.QueryContext(ctx,
+		`SELECT conversion_id, idempotency_key, source_entry_seq, dest_entry_seq,
+		        source_account_id, source_clearing_account_id, fee_account_id,
+		        dest_clearing_account_id, dest_account_id, rounding_account_id,
+		        source_currency, dest_currency,
+		        source_amount_minor, fee_minor, net_source_minor,
+		        base_dest_minor, rounding_delta_minor, dest_amount_minor,
+		        rate_num, rate_den, remainder_num, rounding_mode, committed_ns
+		 FROM fx_conversions
+		 WHERE tenant_id = ?
+		 ORDER BY source_entry_seq ASC`, tID,
+	)
+	if err != nil {
+		return ledger.AuditReceipt{}, err
+	}
+	var fxErr error
+	for fxRows.Next() {
+		var r ledger.FXConversionRow
+		var srcSeq, dstSeq int64
+		var mode string
+		if sErr := fxRows.Scan(
+			&r.ConversionID, &r.IdempotencyKey, &srcSeq, &dstSeq,
+			&r.SourceAccountID, &r.SourceClearingAccountID, &r.FeeAccountID,
+			&r.DestClearingAccountID, &r.DestAccountID, &r.RoundingAccountID,
+			&r.SourceCurrency, &r.DestCurrency,
+			&r.SourceAmountMinor, &r.FeeMinor, &r.NetSourceMinor,
+			&r.BaseDestMinor, &r.RoundingDeltaMinor, &r.DestAmountMinor,
+			&r.RateNum, &r.RateDen, &r.RemainderNum, &mode, &r.CommittedNs,
+		); sErr != nil {
+			_ = fxRows.Close()
+			return ledger.AuditReceipt{}, sErr
+		}
+		r.SourceEntrySeq = uint64(srcSeq)
+		r.DestEntrySeq = uint64(dstSeq)
+		r.RoundingMode = ledger.RoundingMode(mode)
+		if fErr := auditor.FeedFXConversion(r); fErr != nil {
+			fxErr = fErr
+			break
+		}
+	}
+	_ = fxRows.Close()
+	if fxErr != nil {
+		return auditor.Receipt(), ledger.ErrIntegrityViolation
+	}
+	if err := fxRows.Err(); err != nil {
+		return ledger.AuditReceipt{}, err
+	}
+
 	hRows, err := roTx.QueryContext(ctx,
 		`SELECT debit_account_id, credit_account_id, amount_minor FROM holds WHERE tenant_id = ? AND status = ?`,
 		tID, ledger.HoldStatusActive,

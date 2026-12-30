@@ -153,6 +153,9 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 	case strings.HasPrefix(norm, "insert into ledger_postings"):
 		return t.execInsertPosting(args)
 
+	case strings.HasPrefix(norm, "insert into fx_conversions"):
+		return t.execInsertFXConversion(args)
+
 	case strings.HasPrefix(norm, "update tenant_heads set last_seq"):
 		tID := args[2].(string)
 		var h [32]byte
@@ -203,6 +206,7 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 
 	case strings.HasPrefix(norm, "update ledger_postings"), strings.HasPrefix(norm, "delete from ledger_postings"),
 		strings.HasPrefix(norm, "update journal_entries"), strings.HasPrefix(norm, "delete from journal_entries"),
+		strings.HasPrefix(norm, "update fx_conversions"), strings.HasPrefix(norm, "delete from fx_conversions"),
 		strings.HasPrefix(norm, "truncate"):
 		if t.working.triggersEnabled {
 			return pgconn.CommandTag{}, pgImmutableViolation("ledger table is append-only")

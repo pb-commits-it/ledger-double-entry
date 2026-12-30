@@ -89,6 +89,49 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     PRIMARY KEY (tenant_id, idem_key)
 );
 
+CREATE TABLE IF NOT EXISTS fx_conversions (
+    tenant_id                  TEXT NOT NULL,
+    conversion_id              TEXT NOT NULL,
+    idempotency_key            TEXT NOT NULL,
+    source_entry_seq           INTEGER NOT NULL CHECK (source_entry_seq >= 1),
+    dest_entry_seq             INTEGER NOT NULL CHECK (dest_entry_seq = source_entry_seq + 1),
+    source_account_id          TEXT NOT NULL,
+    source_clearing_account_id TEXT NOT NULL,
+    fee_account_id             TEXT NOT NULL DEFAULT '',
+    dest_clearing_account_id   TEXT NOT NULL,
+    dest_account_id            TEXT NOT NULL,
+    rounding_account_id        TEXT NOT NULL,
+    source_currency            TEXT NOT NULL,
+    dest_currency              TEXT NOT NULL CHECK (source_currency <> dest_currency),
+    source_amount_minor        INTEGER NOT NULL CHECK (source_amount_minor > 0),
+    fee_minor                  INTEGER NOT NULL CHECK (fee_minor >= 0 AND fee_minor < source_amount_minor),
+    net_source_minor           INTEGER NOT NULL CHECK (net_source_minor = source_amount_minor - fee_minor),
+    base_dest_minor            INTEGER NOT NULL CHECK (base_dest_minor >= 0),
+    rounding_delta_minor       INTEGER NOT NULL CHECK (rounding_delta_minor IN (0, 1)),
+    dest_amount_minor          INTEGER NOT NULL CHECK (dest_amount_minor = base_dest_minor + rounding_delta_minor AND dest_amount_minor > 0),
+    rate_num                   INTEGER NOT NULL CHECK (rate_num > 0),
+    rate_den                   INTEGER NOT NULL CHECK (rate_den > 0),
+    remainder_num              INTEGER NOT NULL CHECK (remainder_num >= 0 AND remainder_num < rate_den),
+    rounding_mode              TEXT NOT NULL CHECK (rounding_mode IN ('floor', 'ceil', 'half_even')),
+    committed_ns               INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, conversion_id),
+    UNIQUE (tenant_id, idempotency_key),
+    FOREIGN KEY (tenant_id, source_entry_seq) REFERENCES journal_entries(tenant_id, seq),
+    FOREIGN KEY (tenant_id, dest_entry_seq) REFERENCES journal_entries(tenant_id, seq)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_fx_conversions_no_update
+BEFORE UPDATE ON fx_conversions
+BEGIN
+    SELECT RAISE(ABORT, 'ledger: fx_conversions is append-only; UPDATE prohibited');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_fx_conversions_no_delete
+BEFORE DELETE ON fx_conversions
+BEGIN
+    SELECT RAISE(ABORT, 'ledger: fx_conversions is append-only; DELETE prohibited');
+END;
+
 CREATE TRIGGER IF NOT EXISTS trg_journal_entries_no_update
 BEFORE UPDATE ON journal_entries
 BEGIN

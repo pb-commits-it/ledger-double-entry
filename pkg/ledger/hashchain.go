@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -69,6 +70,15 @@ func ComputeEntryHash(
 	return out
 }
 
+type auditedFXEntry struct {
+	seq           uint64
+	idemKey       string
+	currency      string
+	canonicalLegs []Leg
+	terms         FXTerms
+	matched       bool
+}
+
 // ChainAuditor performs O(accounts)-memory streaming verification of a tenant's hash chain,
 // double-entry leg balance, active-hold pending buckets, and per-currency trial balance.
 type ChainAuditor struct {
@@ -86,6 +96,7 @@ type ChainAuditor struct {
 	calcPendDeb     map[string]int64
 	calcPendCred    map[string]int64
 	trialByCurr     map[string]*CurrencyTrialBalance
+	fxEntries       map[uint64]*auditedFXEntry
 	corruptedSeq    uint64
 	violation       string
 }
@@ -102,6 +113,7 @@ func NewChainAuditor(tenantID string, headSeq uint64, headHash [32]byte) *ChainA
 		calcPendDeb:    make(map[string]int64),
 		calcPendCred:   make(map[string]int64),
 		trialByCurr:    make(map[string]*CurrencyTrialBalance),
+		fxEntries:      make(map[uint64]*auditedFXEntry),
 	}
 }
 
@@ -195,6 +207,32 @@ func (a *ChainAuditor) FeedEntry(
 	if len(entryHash) != 32 || !bytes.Equal(entryHash, expected[:]) {
 		return a.fail(seq, fmt.Sprintf("entry_hash mismatch at seq %d", seq))
 	}
+
+	isFXSrc := strings.HasPrefix(idemKey, FXSourceIdemPrefix)
+	isFXDst := strings.HasPrefix(idemKey, FXDestIdemPrefix)
+	if isFXSrc || isFXDst {
+		if entryType != EntryTransfer {
+			return a.fail(seq, fmt.Sprintf("seq %d FX entry has unexpected entry_type %q", seq, entryType))
+		}
+		terms, hasFX, err := ParseFXMetadata(metadataJSON)
+		if !hasFX || err != nil {
+			return a.fail(seq, fmt.Sprintf("seq %d FX entry missing or malformed _fx metadata: %v", seq, err))
+		}
+		if isFXSrc && terms.Side != "source" {
+			return a.fail(seq, fmt.Sprintf("seq %d FX source entry has side %q", seq, terms.Side))
+		}
+		if isFXDst && terms.Side != "dest" {
+			return a.fail(seq, fmt.Sprintf("seq %d FX dest entry has side %q", seq, terms.Side))
+		}
+		a.fxEntries[seq] = &auditedFXEntry{
+			seq:           seq,
+			idemKey:       idemKey,
+			currency:      currency,
+			canonicalLegs: CanonicalizeLegs(legs),
+			terms:         terms,
+		}
+	}
+
 	a.prevHash = expected
 	a.entriesChecked++
 	a.expectedSeq++

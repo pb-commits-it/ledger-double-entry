@@ -80,6 +80,33 @@ type idemRec struct {
 	createdNs    int64
 }
 
+type fxConvRec struct {
+	tenantID                string
+	conversionID            string
+	idemKey                 string
+	sourceEntrySeq          int64
+	destEntrySeq            int64
+	sourceAccountID         string
+	sourceClearingAccountID string
+	feeAccountID            string
+	destClearingAccountID   string
+	destAccountID           string
+	roundingAccountID       string
+	sourceCurrency          string
+	destCurrency            string
+	sourceAmountMinor       int64
+	feeMinor                int64
+	netSourceMinor          int64
+	baseDestMinor           int64
+	roundingDeltaMinor      int64
+	destAmountMinor         int64
+	rateNum                 int64
+	rateDen                 int64
+	remainderNum            int64
+	roundingMode            string
+	committedNs             int64
+}
+
 type dbState struct {
 	migrated        bool
 	triggersEnabled bool
@@ -87,6 +114,7 @@ type dbState struct {
 	accounts        map[string]accountRec // key: tenant + "\x00" + accountID
 	entries         map[string][]journalRec
 	postings        map[string][]postingRec
+	fxConversions   map[string][]fxConvRec
 	holds           map[string]holdRec // key: tenant + "\x00" + holdID
 	holdIdems       map[string]string  // key: tenant + "\x00" + idemKey -> holdID
 	idems           map[string]idemRec // key: tenant + "\x00" + idemKey
@@ -100,6 +128,7 @@ func cloneState(src *dbState) *dbState {
 		accounts:        make(map[string]accountRec, len(src.accounts)),
 		entries:         make(map[string][]journalRec, len(src.entries)),
 		postings:        make(map[string][]postingRec, len(src.postings)),
+		fxConversions:   make(map[string][]fxConvRec, len(src.fxConversions)),
 		holds:           make(map[string]holdRec, len(src.holds)),
 		holdIdems:       make(map[string]string, len(src.holdIdems)),
 		idems:           src.idems,
@@ -128,6 +157,15 @@ func cloneState(src *dbState) *dbState {
 			dst.postings[k] = cp
 		}
 	}
+	for k, list := range src.fxConversions {
+		if src.triggersEnabled {
+			dst.fxConversions[k] = list[:len(list):len(list)]
+		} else {
+			cp := make([]fxConvRec, len(list))
+			copy(cp, list)
+			dst.fxConversions[k] = cp
+		}
+	}
 	for k, v := range src.holds {
 		dst.holds[k] = v
 	}
@@ -154,6 +192,7 @@ func NewPool(opts Options) *Pool {
 			accounts:        make(map[string]accountRec),
 			entries:         make(map[string][]journalRec),
 			postings:        make(map[string][]postingRec),
+			fxConversions:   make(map[string][]fxConvRec),
 			holds:           make(map[string]holdRec),
 			holdIdems:       make(map[string]string),
 			idems:           make(map[string]idemRec),

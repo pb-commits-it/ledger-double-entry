@@ -1,6 +1,10 @@
 package ledger
 
-import "fmt"
+import (
+	"fmt"
+	"math/big"
+	"slices"
+)
 
 func (a *ChainAuditor) FinishEntryStream(hasOrphanPosting bool, orphanSeq uint64) error {
 	if hasOrphanPosting {
@@ -86,7 +90,119 @@ func (a *ChainAuditor) FeedAccount(
 	return nil
 }
 
+func fxTermsMatchRow(terms FXTerms, row FXConversionRow, wantSide string) bool {
+	return terms.ConversionID == row.ConversionID &&
+		terms.Side == wantSide &&
+		terms.SourceAccountID == row.SourceAccountID &&
+		terms.SourceClearingAccountID == row.SourceClearingAccountID &&
+		terms.FeeAccountID == row.FeeAccountID &&
+		terms.DestClearingAccountID == row.DestClearingAccountID &&
+		terms.DestAccountID == row.DestAccountID &&
+		terms.RoundingAccountID == row.RoundingAccountID &&
+		terms.SourceCurrency == row.SourceCurrency &&
+		terms.DestCurrency == row.DestCurrency &&
+		terms.SourceAmountMinor == row.SourceAmountMinor &&
+		terms.FeeMinor == row.FeeMinor &&
+		terms.NetSourceMinor == row.NetSourceMinor &&
+		terms.BaseDestMinor == row.BaseDestMinor &&
+		terms.RoundingDeltaMinor == row.RoundingDeltaMinor &&
+		terms.DestAmountMinor == row.DestAmountMinor &&
+		terms.RateNum == row.RateNum &&
+		terms.RateDen == row.RateDen &&
+		terms.RemainderNum == row.RemainderNum &&
+		terms.RoundingMode == row.RoundingMode
+}
+
+func (a *ChainAuditor) FeedFXConversion(row FXConversionRow) error {
+	if row.DestEntrySeq != row.SourceEntrySeq+1 {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s non-consecutive seq pair (%d, %d)", row.ConversionID, row.SourceEntrySeq, row.DestEntrySeq))
+	}
+	src, okSrc := a.fxEntries[row.SourceEntrySeq]
+	dst, okDst := a.fxEntries[row.DestEntrySeq]
+	if !okSrc || !okDst {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s references missing FX journal entry pair (%d, %d)", row.ConversionID, row.SourceEntrySeq, row.DestEntrySeq))
+	}
+	if src.matched || dst.matched {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("duplicate fx_conversions row for seq pair (%d, %d)", row.SourceEntrySeq, row.DestEntrySeq))
+	}
+	if src.idemKey != FXSourceIdemPrefix+row.IdempotencyKey || dst.idemKey != FXDestIdemPrefix+row.IdempotencyKey {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s idempotency key mismatch against journal entries", row.ConversionID))
+	}
+	if row.SourceCurrency == row.DestCurrency || src.currency != row.SourceCurrency || dst.currency != row.DestCurrency {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s currency mismatch against journal entries", row.ConversionID))
+	}
+	if !fxTermsMatchRow(src.terms, row, "source") || !fxTermsMatchRow(dst.terms, row, "dest") {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s row does not match hash-committed _fx metadata", row.ConversionID))
+	}
+
+	if row.SourceAmountMinor <= 0 || row.FeeMinor < 0 || row.FeeMinor >= row.SourceAmountMinor {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s invalid source or fee amount", row.ConversionID))
+	}
+	if (row.FeeMinor == 0 && row.FeeAccountID != "") || (row.FeeMinor > 0 && row.FeeAccountID == "") {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s fee account inconsistency", row.ConversionID))
+	}
+	if row.NetSourceMinor != row.SourceAmountMinor-row.FeeMinor {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s net_source_minor mismatch", row.ConversionID))
+	}
+	if row.RateNum <= 0 || row.RateDen <= 0 || row.RemainderNum < 0 || row.RemainderNum >= row.RateDen {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s invalid rate or remainder", row.ConversionID))
+	}
+
+	lhs := new(big.Int).Mul(big.NewInt(row.NetSourceMinor), big.NewInt(row.RateNum))
+	rhs := new(big.Int).Mul(big.NewInt(row.BaseDestMinor), big.NewInt(row.RateDen))
+	rhs.Add(rhs, big.NewInt(row.RemainderNum))
+	if lhs.Cmp(rhs) != 0 {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s rational conservation identity violated", row.ConversionID))
+	}
+	sumDest, err := CheckedAddInt64(row.BaseDestMinor, row.RoundingDeltaMinor)
+	if err != nil || sumDest != row.DestAmountMinor {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s dest amount conservation violated", row.ConversionID))
+	}
+	quote, err := ComputeFXQuote(row.NetSourceMinor, row.RateNum, row.RateDen, row.RoundingMode)
+	if err != nil ||
+		quote.BaseDestMinor != row.BaseDestMinor ||
+		quote.RoundingDeltaMinor != row.RoundingDeltaMinor ||
+		quote.DestAmountMinor != row.DestAmountMinor ||
+		quote.RemainderNum != row.RemainderNum {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s quote recomputation mismatch", row.ConversionID))
+	}
+
+	wantSrcLegs, wantDstLegs := BuildFXLegs(FXConvertCommand{
+		SourceAccountID:         row.SourceAccountID,
+		SourceClearingAccountID: row.SourceClearingAccountID,
+		FeeAccountID:            row.FeeAccountID,
+		DestClearingAccountID:   row.DestClearingAccountID,
+		DestAccountID:           row.DestAccountID,
+		RoundingAccountID:       row.RoundingAccountID,
+		SourceAmountMinor:       row.SourceAmountMinor,
+		FeeMinor:                row.FeeMinor,
+	}, quote)
+	if !slices.Equal(src.canonicalLegs, CanonicalizeLegs(wantSrcLegs)) {
+		return a.fail(row.SourceEntrySeq, fmt.Sprintf("fx conversion %s source entry postings mismatch", row.ConversionID))
+	}
+	if !slices.Equal(dst.canonicalLegs, CanonicalizeLegs(wantDstLegs)) {
+		return a.fail(row.DestEntrySeq, fmt.Sprintf("fx conversion %s dest entry postings mismatch", row.ConversionID))
+	}
+
+	src.matched = true
+	dst.matched = true
+	return nil
+}
+
 func (a *ChainAuditor) Finalize() (AuditReceipt, error) {
+	if len(a.fxEntries) > 0 {
+		fxSeqs := make([]uint64, 0, len(a.fxEntries))
+		for seq := range a.fxEntries {
+			fxSeqs = append(fxSeqs, seq)
+		}
+		slices.Sort(fxSeqs)
+		for _, seq := range fxSeqs {
+			if !a.fxEntries[seq].matched {
+				err := a.fail(seq, fmt.Sprintf("unmatched FX journal entry at seq %d missing fx_conversions audit row", seq))
+				return a.Receipt(), err
+			}
+		}
+	}
 	for acct := range a.calcPostedDeb {
 		if !a.seenAccounts[acct] {
 			err := a.fail(0, fmt.Sprintf("postings reference missing account %s", acct))

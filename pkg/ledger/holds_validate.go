@@ -52,6 +52,9 @@ func ValidateHoldCommand(cmd HoldCommand) (HoldCommand, error) {
 	if cmd.MetadataJSON, err = NormalizeMetadataJSON(cmd.MetadataJSON); err != nil {
 		return HoldCommand{}, err
 	}
+	if err := RejectReservedMetadataKeys(cmd.MetadataJSON); err != nil {
+		return HoldCommand{}, err
+	}
 	return cmd, nil
 }
 
@@ -91,6 +94,9 @@ func ValidateCaptureCommand(cmd CaptureCommand) (CaptureCommand, error) {
 		return CaptureCommand{}, ErrInvalidAmount
 	}
 	if cmd.MetadataJSON, err = NormalizeMetadataJSON(cmd.MetadataJSON); err != nil {
+		return CaptureCommand{}, err
+	}
+	if err := RejectReservedMetadataKeys(cmd.MetadataJSON); err != nil {
 		return CaptureCommand{}, err
 	}
 	return cmd, nil

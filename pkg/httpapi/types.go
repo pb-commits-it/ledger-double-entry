@@ -53,3 +53,22 @@ type sweepReq struct {
 	TenantID string `json:"tenant_id"`
 	Limit    int    `json:"limit,omitempty"`
 }
+
+type fxConvertReq struct {
+	TenantID                string              `json:"tenant_id"`
+	IdempotencyKey          string              `json:"idempotency_key,omitempty"`
+	SourceAccountID         string              `json:"source_account_id"`
+	SourceClearingAccountID string              `json:"source_clearing_account_id"`
+	FeeAccountID            string              `json:"fee_account_id,omitempty"`
+	DestClearingAccountID   string              `json:"dest_clearing_account_id"`
+	DestAccountID           string              `json:"dest_account_id"`
+	RoundingAccountID       string              `json:"rounding_account_id"`
+	SourceCurrency          string              `json:"source_currency"`
+	DestCurrency            string              `json:"dest_currency"`
+	SourceAmountMinor       int64               `json:"source_amount_minor"`
+	FeeMinor                int64               `json:"fee_minor,omitempty"`
+	RateNum                 int64               `json:"rate_num"`
+	RateDen                 int64               `json:"rate_den"`
+	RoundingMode            ledger.RoundingMode `json:"rounding_mode"`
+	Metadata                json.RawMessage     `json:"metadata,omitempty"`
+}

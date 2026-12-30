@@ -40,13 +40,12 @@ func checkIdempotentJournalPG(ctx context.Context, q pgRowQuerier, tenantID, ide
 	return entry, true, nil
 }
 
-func appendJournalEntryPG(
+func appendJournalEntryCorePG(
 	ctx context.Context,
 	tx pgx.Tx,
 	tenantID, entryType, idemKey, holdID, currency string,
 	legs []ledger.Leg,
 	metadataJSON []byte,
-	reqHash [32]byte,
 ) (ledger.JournalEntry, error) {
 	var lastSeq int64
 	var prevHashBytes []byte
@@ -96,7 +95,7 @@ func appendJournalEntryPG(
 	if legs == nil {
 		legs = []ledger.Leg{}
 	}
-	entry := ledger.JournalEntry{
+	return ledger.JournalEntry{
 		EntryID:        entryID,
 		TenantID:       tenantID,
 		Seq:            nextSeq,
@@ -110,6 +109,20 @@ func appendJournalEntryPG(
 		EntryHash:      hex.EncodeToString(entryHash[:]),
 		CommittedAt:    time.Unix(0, nowNs).UTC(),
 		Replayed:       false,
+	}, nil
+}
+
+func appendJournalEntryPG(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, entryType, idemKey, holdID, currency string,
+	legs []ledger.Leg,
+	metadataJSON []byte,
+	reqHash [32]byte,
+) (ledger.JournalEntry, error) {
+	entry, err := appendJournalEntryCorePG(ctx, tx, tenantID, entryType, idemKey, holdID, currency, legs, metadataJSON)
+	if err != nil {
+		return ledger.JournalEntry{}, err
 	}
 	respBytes, err := json.Marshal(entry)
 	if err != nil {
@@ -118,7 +131,7 @@ func appendJournalEntryPG(
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO idempotency_keys (tenant_id, idem_key, op_type, request_hash, response_json, created_ns)
 		 VALUES ($1, $2, $3, $4, $5, $6)`,
-		tenantID, idemKey, entryType, reqHash[:], string(respBytes), nowNs,
+		tenantID, idemKey, entryType, reqHash[:], string(respBytes), entry.CommittedAt.UnixNano(),
 	); err != nil {
 		return ledger.JournalEntry{}, err
 	}
