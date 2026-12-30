@@ -1,11 +1,14 @@
 package chaos_test
 
 import (
+	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/pb-commits-it/ledger-double-entry/pkg/chaos"
@@ -244,6 +247,155 @@ func TestValidateReportReconciliationRejectsDrift(t *testing.T) {
 		}
 	})
 
+	t.Run("pooled_median_rank_proof", func(t *testing.T) {
+		repLow := buildSyntheticReport(t, base)
+		if err := chaos.ValidateReportReconciliation(repLow); err != nil {
+			t.Fatalf("clean baseline failed: %v", err)
+		}
+		// Keep w0 counts within ladder bounds [50, 74] while pushing sum(count_le) < rank50 (200).
+		repLow.Windows[0].CountLTHeadlineP50 = 55
+		repLow.Windows[0].CountLEHeadlineP50 = 55
+		err := chaos.ValidateReportReconciliation(repLow)
+		if err == nil || !strings.Contains(err.Error(), "pooled median proof failed") {
+			t.Fatalf("expected pooled median proof error when sum(count_le) < rank50, got %v", err)
+		}
+
+		repHigh := buildSyntheticReport(t, base)
+		// Keep w0 counts within ladder bounds [50, 74] while pushing sum(count_lt) >= rank50 (200).
+		repHigh.Windows[0].CountLTHeadlineP50 = 70
+		repHigh.Windows[0].CountLEHeadlineP50 = 70
+		err = chaos.ValidateReportReconciliation(repHigh)
+		if err == nil || !strings.Contains(err.Error(), "pooled median proof failed") {
+			t.Fatalf("expected pooled median proof error when sum(count_lt) >= rank50, got %v", err)
+		}
+	})
+
+	t.Run("sum_of_sigkills_in_window", func(t *testing.T) {
+		rep := buildSyntheticReport(t, base)
+		if err := chaos.ValidateReportReconciliation(rep); err != nil {
+			t.Fatalf("clean baseline failed: %v", err)
+		}
+		rep.Windows[0].SigkillsInWin += 1
+		err := chaos.ValidateReportReconciliation(rep)
+		if err == nil || !strings.Contains(err.Error(), "sum(window.sigkills_in_window)") {
+			t.Fatalf("expected sigkills_in_window sum mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("p95_and_p99_order_statistic_feasibility", func(t *testing.T) {
+		rep95 := buildSyntheticReport(t, base)
+		if err := chaos.ValidateReportReconciliation(rep95); err != nil {
+			t.Fatalf("clean baseline failed: %v", err)
+		}
+		// 1440 == min(w.P95) passes headline range check but fails pooled p95 quartile feasibility (maxLE=360 < 380).
+		rep95.P95LatencyUs = 1440
+		err := chaos.ValidateReportReconciliation(rep95)
+		if err == nil || !strings.Contains(err.Error(), "quartile feasibility failed for p95") {
+			t.Fatalf("expected p95 quartile feasibility error, got %v", err)
+		}
+
+		rep99 := buildSyntheticReport(t, base)
+		// 1650 is within [min(w.P99)=1480, max(w.P99)=1780] and >= P95 (1640) but fails p99 feasibility (maxLE=392 < 396).
+		rep99.P99LatencyUs = 1650
+		err = chaos.ValidateReportReconciliation(rep99)
+		if err == nil || !strings.Contains(err.Error(), "quartile feasibility failed for p99") {
+			t.Fatalf("expected p99 quartile feasibility error, got %v", err)
+		}
+	})
+
+	t.Run("headline_p50_within_window_p50_range", func(t *testing.T) {
+		recountFor := func(rep *chaos.Report, target int64) {
+			rep.P50LatencyUs = target
+			for i, raw := range base {
+				ws := append([]int64(nil), raw...)
+				slices.Sort(ws)
+				rep.Windows[i].CountLTHeadlineP50 = sort.Search(len(ws), func(j int) bool { return ws[j] >= target })
+				rep.Windows[i].CountLEHeadlineP50 = sort.Search(len(ws), func(j int) bool { return ws[j] > target })
+			}
+		}
+
+		repBelow := buildSyntheticReport(t, base)
+		if err := chaos.ValidateReportReconciliation(repBelow); err != nil {
+			t.Fatalf("clean baseline failed: %v", err)
+		}
+		// 980 is below min(w.P50)=990 while keeping per-window LT/LE counts consistent with each window ladder.
+		recountFor(&repBelow, 980)
+		err := chaos.ValidateReportReconciliation(repBelow)
+		if err == nil || strings.Contains(err.Error(), "outside ladder bounds") {
+			t.Fatalf("expected headline p50 below window min to fail reconciliation (not ladder bounds), got %v", err)
+		}
+
+		repAbove := buildSyntheticReport(t, base)
+		// 1300 is above max(w.P50)=1290 (and below headline P95=1640) with ladder-consistent window counts.
+		recountFor(&repAbove, 1300)
+		err = chaos.ValidateReportReconciliation(repAbove)
+		if err == nil || strings.Contains(err.Error(), "outside ladder bounds") {
+			t.Fatalf("expected headline p50 above window max to fail reconciliation (not ladder bounds), got %v", err)
+		}
+
+		repP95Range := buildSyntheticReport(t, base)
+		repP95Range.P95LatencyUs = 1430 // below min(w.P95)=1440 while >= P50=1140
+		err = chaos.ValidateReportReconciliation(repP95Range)
+		if err == nil || !strings.Contains(err.Error(), "outside window p95 range") {
+			t.Fatalf("expected headline p95 below window min to fail range check, got %v", err)
+		}
+
+		repP99Range := buildSyntheticReport(t, base)
+		repP99Range.P99LatencyUs = 1790 // above max(w.P99)=1780
+		err = chaos.ValidateReportReconciliation(repP99Range)
+		if err == nil || !strings.Contains(err.Error(), "outside window p99 range") {
+			t.Fatalf("expected headline p99 above window max to fail range check, got %v", err)
+		}
+	})
+
+	t.Run("cumulative_completed_ops", func(t *testing.T) {
+		rep := buildSyntheticReport(t, base)
+		if err := chaos.ValidateReportReconciliation(rep); err != nil {
+			t.Fatalf("clean baseline failed: %v", err)
+		}
+		rep.Windows[1].CompletedOps += 1
+		err := chaos.ValidateReportReconciliation(rep)
+		if err == nil || !strings.Contains(err.Error(), "does not match cumulative op_count") {
+			t.Fatalf("expected cumulative completed_ops mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("per_window_lt_le_ladder_bounds", func(t *testing.T) {
+		repLT := buildSyntheticReport(t, base)
+		if err := chaos.ValidateReportReconciliation(repLT); err != nil {
+			t.Fatalf("clean baseline failed: %v", err)
+		}
+		// Shift 15 from w0 to w1 so sum(LT) stays valid (<200) while w0 violates its [50, 74] ladder min.
+		repLT.Windows[0].CountLTHeadlineP50 = 49
+		repLT.Windows[1].CountLTHeadlineP50 = 69
+		err := chaos.ValidateReportReconciliation(repLT)
+		if err == nil || !strings.Contains(err.Error(), "count_lt_headline_p50=49 outside ladder bounds") {
+			t.Fatalf("expected count_lt_headline_p50 ladder bounds error, got %v", err)
+		}
+
+		repLE := buildSyntheticReport(t, base)
+		// Push w0.CountLE above its [50, 74] ladder max while keeping sum(LE) >= 200 and 0 <= LT <= LE <= OpCount.
+		repLE.Windows[0].CountLEHeadlineP50 = 75
+		repLE.Windows[1].CountLTHeadlineP50 = 50
+		repLE.Windows[1].CountLEHeadlineP50 = 50
+		err = chaos.ValidateReportReconciliation(repLE)
+		if err == nil || !strings.Contains(err.Error(), "count_le_headline_p50=75 outside ladder bounds") {
+			t.Fatalf("expected count_le_headline_p50 ladder bounds error, got %v", err)
+		}
+	})
+
+	t.Run("sum_of_replays_in_window", func(t *testing.T) {
+		rep := buildSyntheticReport(t, base)
+		if err := chaos.ValidateReportReconciliation(rep); err != nil {
+			t.Fatalf("clean baseline failed: %v", err)
+		}
+		rep.Windows[0].ReplaysInWindow += 1
+		err := chaos.ValidateReportReconciliation(rep)
+		if err == nil || !strings.Contains(err.Error(), "sum(window.replays_in_window)") {
+			t.Fatalf("expected replays_in_window sum mismatch error, got %v", err)
+		}
+	})
+
 	t.Run("invalid_provenance_dirty_and_short_sha", func(t *testing.T) {
 		rep := buildSyntheticReport(t, base)
 		rep.Provenance.GitDirty = true
@@ -261,6 +413,117 @@ func TestValidateReportReconciliationRejectsDrift(t *testing.T) {
 		rep3.Provenance.EngineVersion = ""
 		if err := chaos.ValidateCommittedProvenance(rep3); err == nil {
 			t.Fatalf("expected error when provenance.engine_version is empty")
+		}
+	})
+}
+
+func TestCollectProvenanceFailsClosed(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("outside_git_checkout_fails_closed", func(t *testing.T) {
+		tmp := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmp, "go.mod"), []byte("module example.com/nogit\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		t.Chdir(tmp)
+
+		provOverride := chaos.CollectProvenance(ctx, chaos.Config{
+			Driver:     "sqlite",
+			CodeGitSHA: "0123456789abcdef0123456789abcdef01234567",
+		})
+		if !provOverride.GitDirty {
+			t.Fatalf("expected GitDirty=true outside a git checkout even with --code-git-sha, got %+v", provOverride)
+		}
+		err := chaos.ValidateCommittedProvenance(chaos.Report{Provenance: provOverride})
+		if err == nil || !strings.Contains(err.Error(), "git_dirty") {
+			t.Fatalf("expected ValidateCommittedProvenance to reject non-git override with git_dirty error, got %v", err)
+		}
+
+		provAuto := chaos.CollectProvenance(ctx, chaos.Config{Driver: "sqlite"})
+		if !provAuto.GitDirty {
+			t.Fatalf("expected GitDirty=true outside a git checkout without override, got %+v", provAuto)
+		}
+		if err := chaos.ValidateCommittedProvenance(chaos.Report{Provenance: provAuto}); err == nil {
+			t.Fatalf("expected ValidateCommittedProvenance to fail outside git checkout")
+		}
+	})
+
+	t.Run("code_git_sha_mismatch_head_fails_closed", func(t *testing.T) {
+		tmp := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmp, "go.mod"), []byte("module example.com/withgit\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		runGit := func(args ...string) string {
+			cmd := exec.CommandContext(ctx, "git", append([]string{"-C", tmp}, args...)...)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		runGit("init")
+		runGit("add", "go.mod")
+		runGit("-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "init")
+		headSHA := runGit("rev-parse", "HEAD")
+
+		wrongSHA := "0" + headSHA[1:]
+		if headSHA[0] == '0' {
+			wrongSHA = "1" + headSHA[1:]
+		}
+
+		t.Chdir(tmp)
+
+		provMismatch := chaos.CollectProvenance(ctx, chaos.Config{
+			Driver:     "sqlite",
+			CodeGitSHA: wrongSHA,
+		})
+		if !provMismatch.GitDirty {
+			t.Fatalf("expected GitDirty=true when --code-git-sha (%s) != HEAD (%s), got %+v", wrongSHA, headSHA, provMismatch)
+		}
+		err := chaos.ValidateCommittedProvenance(chaos.Report{Provenance: provMismatch})
+		if err == nil || !strings.Contains(err.Error(), "git_dirty") {
+			t.Fatalf("expected ValidateCommittedProvenance to reject mismatched --code-git-sha with git_dirty, got %v", err)
+		}
+
+		provMatch := chaos.CollectProvenance(ctx, chaos.Config{
+			Driver:     "sqlite",
+			CodeGitSHA: headSHA,
+		})
+		if provMatch.GitDirty || provMatch.CodeGitSHA != headSHA {
+			t.Fatalf("expected clean provenance for matching HEAD %s, got %+v", headSHA, provMatch)
+		}
+		if provMatch.DriverModule == "" {
+			// go test binaries may omit debug.ReadBuildInfo().Deps; populate for validator check.
+			provMatch.DriverModule = "modernc.org/sqlite@v1.37.0"
+		}
+		if err := chaos.ValidateCommittedProvenance(chaos.Report{Provenance: provMatch}); err != nil {
+			t.Fatalf("expected matching clean HEAD provenance to pass validation, got %v (prov=%+v)", err, provMatch)
+		}
+
+		provAuto := chaos.CollectProvenance(ctx, chaos.Config{Driver: "sqlite"})
+		if provAuto.GitDirty || provAuto.CodeGitSHA != headSHA {
+			t.Fatalf("expected auto-detected clean HEAD %s, got %+v", headSHA, provAuto)
+		}
+		if provAuto.DriverModule == "" {
+			provAuto.DriverModule = "modernc.org/sqlite@v1.37.0"
+		}
+		if err := chaos.ValidateCommittedProvenance(chaos.Report{Provenance: provAuto}); err != nil {
+			t.Fatalf("expected auto-detected clean HEAD provenance to pass validation, got %v", err)
+		}
+
+		// Dirtying the working tree must fail closed even when --code-git-sha matches HEAD.
+		if err := os.WriteFile(filepath.Join(tmp, "untracked.txt"), []byte("dirty\n"), 0o644); err != nil {
+			t.Fatalf("write untracked.txt: %v", err)
+		}
+		provDirty := chaos.CollectProvenance(ctx, chaos.Config{
+			Driver:     "sqlite",
+			CodeGitSHA: headSHA,
+		})
+		if !provDirty.GitDirty {
+			t.Fatalf("expected GitDirty=true on dirty worktree even with matching --code-git-sha, got %+v", provDirty)
+		}
+		if err := chaos.ValidateCommittedProvenance(chaos.Report{Provenance: provDirty}); err == nil || !strings.Contains(err.Error(), "git_dirty") {
+			t.Fatalf("expected ValidateCommittedProvenance to reject dirty worktree with git_dirty, got %v", err)
 		}
 	})
 }

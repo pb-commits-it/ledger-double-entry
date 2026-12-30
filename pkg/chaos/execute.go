@@ -44,9 +44,14 @@ func SweepUntilDrained(ctx context.Context, batchLimit int, sweepBatch func(limi
 	}
 }
 
-func collectProvenance(ctx context.Context, cfg Config) Provenance {
+// CollectProvenance gathers runtime, engine, and live git provenance for a chaos run.
+// Git cleanliness fails closed (GitDirty=true) whenever live git status or HEAD cannot
+// be verified, or when cfg.CodeGitSHA is explicitly provided and differs from live HEAD.
+func CollectProvenance(ctx context.Context, cfg Config) Provenance {
+	overrideSHA := strings.TrimSpace(cfg.CodeGitSHA)
 	prov := Provenance{
-		CodeGitSHA:    strings.TrimSpace(cfg.CodeGitSHA),
+		CodeGitSHA:    overrideSHA,
+		GitDirty:      true,
 		GoVersion:     runtime.Version(),
 		GOOS:          runtime.GOOS,
 		GOARCH:        runtime.GOARCH,
@@ -60,7 +65,6 @@ func collectProvenance(ctx context.Context, cfg Config) Provenance {
 		targetMod = "github.com/jackc/pgx/v5"
 	}
 	var vcsRev string
-	var vcsMod bool
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, dep := range bi.Deps {
 			if dep.Path == targetMod {
@@ -69,35 +73,42 @@ func collectProvenance(ctx context.Context, cfg Config) Provenance {
 			}
 		}
 		for _, setting := range bi.Settings {
-			switch setting.Key {
-			case "vcs.revision":
+			if setting.Key == "vcs.revision" {
 				vcsRev = strings.TrimSpace(setting.Value)
-			case "vcs.modified":
-				vcsMod = setting.Value == "true"
 			}
 		}
 	}
 
-	gitResolved := false
+	liveHead := ""
+	headOK := false
+	statusOK := false
+	statusClean := false
 	if modRoot, err := findModuleRoot(); err == nil {
-		if prov.CodeGitSHA == "" {
-			if out, gErr := exec.CommandContext(ctx, "git", "-C", modRoot, "rev-parse", "HEAD").Output(); gErr == nil {
-				prov.CodeGitSHA = strings.TrimSpace(string(out))
-				gitResolved = true
-			}
-		} else {
-			gitResolved = true
+		if out, gErr := exec.CommandContext(ctx, "git", "-C", modRoot, "rev-parse", "HEAD").Output(); gErr == nil {
+			liveHead = strings.TrimSpace(string(out))
+			headOK = liveHead != ""
 		}
 		if stOut, sErr := exec.CommandContext(ctx, "git", "-C", modRoot, "status", "--porcelain").Output(); sErr == nil {
-			prov.GitDirty = len(strings.TrimSpace(string(stOut))) > 0
-			gitResolved = true
+			statusOK = true
+			statusClean = len(strings.TrimSpace(string(stOut))) == 0
 		}
 	}
-	if !gitResolved {
+	if headOK && statusOK {
+		if overrideSHA == "" {
+			prov.CodeGitSHA = liveHead
+			prov.GitDirty = !statusClean
+		} else if overrideSHA == liveHead {
+			prov.CodeGitSHA = overrideSHA
+			prov.GitDirty = !statusClean
+		} else {
+			prov.CodeGitSHA = overrideSHA
+			prov.GitDirty = true
+		}
+	} else {
 		if prov.CodeGitSHA == "" && vcsRev != "" {
 			prov.CodeGitSHA = vcsRev
 		}
-		prov.GitDirty = vcsMod
+		prov.GitDirty = true
 	}
 
 	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -306,7 +317,7 @@ func verifyPostChaosInvariants(
 
 	rep := Report{
 		Driver: cfg.Driver, TenantID: cfg.TenantID,
-		Provenance:             collectProvenance(ctx, cfg),
+		Provenance:             CollectProvenance(ctx, cfg),
 		TotalOperations:        cfg.Txns,
 		Workers:                cfg.Workers,
 		Wallets:                cfg.Wallets,

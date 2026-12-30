@@ -77,21 +77,59 @@ fi
 
 CONTAINERS=()
 TMP_DIRS=()
+PG_CID=""
+PG_PORT=""
+ACTIVE_PID=""
 
 cleanup() {
-	local cid dir
-	for cid in "${CONTAINERS[@]:-}"; do
-		if [[ -n "$cid" ]]; then
-			docker rm -f "$cid" >/dev/null 2>&1 || true
+	local cid dir labeled_cids
+	if [[ -n "$ACTIVE_PID" ]]; then
+		if command -v pkill >/dev/null 2>&1; then
+			pkill -TERM -P "$ACTIVE_PID" >/dev/null 2>&1 || true
 		fi
-	done
-	for dir in "${TMP_DIRS[@]:-}"; do
-		if [[ -n "$dir" && -d "$dir" ]]; then
-			rm -rf "$dir" || true
+		kill -TERM "$ACTIVE_PID" >/dev/null 2>&1 || true
+		wait "$ACTIVE_PID" >/dev/null 2>&1 || true
+		ACTIVE_PID=""
+	fi
+	if [[ "${#CONTAINERS[@]}" -gt 0 ]]; then
+		for cid in "${CONTAINERS[@]}"; do
+			if [[ -n "$cid" ]]; then
+				docker rm -f "$cid" >/dev/null 2>&1 || true
+			fi
+		done
+	fi
+	if command -v docker >/dev/null 2>&1; then
+		labeled_cids="$(docker ps -aq --filter "label=lde-verify=$$" 2>/dev/null || true)"
+		if [[ -n "$labeled_cids" ]]; then
+			while IFS= read -r cid; do
+				if [[ -n "$cid" ]]; then
+					docker rm -f "$cid" >/dev/null 2>&1 || true
+				fi
+			done <<< "$labeled_cids"
 		fi
-	done
+	fi
+	if [[ "${#TMP_DIRS[@]}" -gt 0 ]]; then
+		for dir in "${TMP_DIRS[@]}"; do
+			if [[ -n "$dir" && -d "$dir" ]]; then
+				rm -rf "$dir" || true
+			fi
+		done
+	fi
 }
-trap cleanup EXIT INT TERM
+
+on_signal() {
+	local sig="$1"
+	trap - EXIT INT TERM
+	cleanup
+	if [[ "$sig" == "INT" ]]; then
+		exit 130
+	fi
+	exit 143
+}
+
+trap cleanup EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
 
 require_cmd() {
 	if ! command -v "$1" >/dev/null 2>&1; then
@@ -127,6 +165,9 @@ fi
 start_ephemeral_postgres() {
 	local img="$1"
 	local pull_flag=()
+	PG_CID=""
+	PG_PORT=""
+
 	if [[ "$OFFLINE" -eq 1 ]]; then
 		if ! docker image inspect "$img" >/dev/null 2>&1; then
 			echo "ERROR: --offline requested but Docker image '$img' is not cached locally." >&2
@@ -138,7 +179,8 @@ start_ephemeral_postgres() {
 	fi
 
 	local cid
-	cid="$(docker run -d "${pull_flag[@]}" \
+	cid="$(docker run -d "${pull_flag[@]+"${pull_flag[@]}"}" \
+		--label "lde-verify=$$" \
 		-e POSTGRES_PASSWORD=testpassword \
 		-e POSTGRES_USER=postgres \
 		-e POSTGRES_DB=postgres \
@@ -147,15 +189,16 @@ start_ephemeral_postgres() {
 	CONTAINERS+=("$cid")
 
 	local ready=0
-	for _ in $(seq 1 60); do
-		if docker exec "$cid" pg_isready -U postgres -d postgres >/dev/null 2>&1; then
+	local i
+	for ((i = 1; i <= 60; i++)); do
+		if docker exec "$cid" pg_isready -h 127.0.0.1 -p 5432 -U postgres -d postgres >/dev/null 2>&1; then
 			ready=1
 			break
 		fi
 		sleep 0.5
 	done
 	if [[ "$ready" -ne 1 ]]; then
-		echo "ERROR: PostgreSQL container '$img' ($cid) failed to become ready within 30s" >&2
+		echo "ERROR: PostgreSQL container '$img' ($cid) failed to become ready over TCP within 30s" >&2
 		docker logs "$cid" >&2 || true
 		exit 1
 	fi
@@ -166,7 +209,8 @@ start_ephemeral_postgres() {
 		echo "ERROR: could not determine mapped host port for container $cid" >&2
 		exit 1
 	fi
-	printf '%s %s\n' "$cid" "$host_port"
+	PG_CID="$cid"
+	PG_PORT="$host_port"
 }
 
 stop_container_now() {
@@ -174,12 +218,18 @@ stop_container_now() {
 	docker rm -f "$cid" >/dev/null 2>&1 || true
 	local next=()
 	local c
-	for c in "${CONTAINERS[@]:-}"; do
-		if [[ -n "$c" && "$c" != "$cid" ]]; then
-			next+=("$c")
-		fi
-	done
-	CONTAINERS=("${next[@]:-}")
+	if [[ "${#CONTAINERS[@]}" -gt 0 ]]; then
+		for c in "${CONTAINERS[@]}"; do
+			if [[ -n "$c" && "$c" != "$cid" ]]; then
+				next+=("$c")
+			fi
+		done
+	fi
+	if [[ "${#next[@]}" -gt 0 ]]; then
+		CONTAINERS=("${next[@]}")
+	else
+		CONTAINERS=()
+	fi
 }
 
 run_core_checks() {
@@ -203,7 +253,18 @@ run_core_checks() {
 	CGO_ENABLED=0 go build -o "$tmp_bin/ledgerctl" ./cmd/ledgerctl
 
 	echo "==> Running race-detector test suite (CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./...)"
-	CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./...
+	local rc=0
+	CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./... &
+	ACTIVE_PID=$!
+	if wait "$ACTIVE_PID"; then
+		rc=0
+	else
+		rc=$?
+	fi
+	ACTIVE_PID=""
+	if [[ "$rc" -ne 0 ]]; then
+		exit "$rc"
+	fi
 }
 
 run_pg_matrix() {
@@ -216,19 +277,26 @@ run_pg_matrix() {
 	local versions=("14" "15" "16" "17")
 	local statuses=()
 	local overall=0
+	local ver img cid port dsn pg_ver rc row
 
 	for ver in "${versions[@]}"; do
-		local img="postgres:${ver}-alpine"
+		img="postgres:${ver}-alpine"
 		echo "==> PostgreSQL matrix: starting $img"
-		local started cid port dsn
-		started="$(start_ephemeral_postgres "$img")"
-		cid="${started%% *}"
-		port="${started##* }"
+		start_ephemeral_postgres "$img"
+		cid="$PG_CID"
+		port="$PG_PORT"
 		dsn="postgres://postgres:testpassword@127.0.0.1:${port}/postgres?sslmode=disable"
-		local pg_ver
-		pg_ver="$(docker exec "$cid" psql -U postgres -d postgres -tAc 'SHOW server_version;' | tr -d '[:space:]')"
+		pg_ver="$(docker exec -e PGPASSWORD=testpassword "$cid" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc 'SHOW server_version;' | tr -d '[:space:]')"
 		echo "==> PostgreSQL ${ver} (${pg_ver}) on 127.0.0.1:${port}: running go test -race -count=1 -timeout 10m ./..."
-		if DATABASE_URL="$dsn" CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./...; then
+		DATABASE_URL="$dsn" CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./... &
+		ACTIVE_PID=$!
+		if wait "$ACTIVE_PID"; then
+			rc=0
+		else
+			rc=$?
+		fi
+		ACTIVE_PID=""
+		if [[ "$rc" -eq 0 ]]; then
 			statuses+=("postgres:${ver}-alpine (${pg_ver})|PASS")
 		else
 			statuses+=("postgres:${ver}-alpine (${pg_ver})|FAIL")
@@ -260,6 +328,7 @@ run_chaos_sqlite() {
 run_chaos_postgres() {
 	local dsn="${DATABASE_URL:-}"
 	local cid=""
+	local port=""
 	if [[ -z "$dsn" ]]; then
 		require_cmd docker
 		if ! docker info >/dev/null 2>&1; then
@@ -267,10 +336,9 @@ run_chaos_postgres() {
 			exit 1
 		fi
 		echo "==> Starting ephemeral postgres:17-alpine for 100,000-op SIGKILL chaos benchmark"
-		local started port
-		started="$(start_ephemeral_postgres "postgres:17-alpine")"
-		cid="${started%% *}"
-		port="${started##* }"
+		start_ephemeral_postgres "postgres:17-alpine"
+		cid="$PG_CID"
+		port="$PG_PORT"
 		dsn="postgres://postgres:testpassword@127.0.0.1:${port}/postgres?sslmode=disable"
 	fi
 
@@ -279,10 +347,21 @@ run_chaos_postgres() {
 	if [[ -n "$JSON_OUT" ]]; then
 		args+=(--json-out "$JSON_OUT")
 	fi
-	DATABASE_URL="$dsn" go "${args[@]}"
+	local rc=0
+	DATABASE_URL="$dsn" go "${args[@]}" &
+	ACTIVE_PID=$!
+	if wait "$ACTIVE_PID"; then
+		rc=0
+	else
+		rc=$?
+	fi
+	ACTIVE_PID=""
 
 	if [[ -n "$cid" ]]; then
 		stop_container_now "$cid"
+	fi
+	if [[ "$rc" -ne 0 ]]; then
+		exit "$rc"
 	fi
 }
 

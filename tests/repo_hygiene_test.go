@@ -68,7 +68,7 @@ func TestNoGitHubActionsAndVerifyScriptPresent(t *testing.T) {
 	}
 }
 
-func TestNoInternalFactoryLabels(t *testing.T) {
+func TestNoInternalReviewLabels(t *testing.T) {
 	root := findRepoRoot(t)
 	lawRe := regexp.MustCompile(`(?i)\bLaw\s+[0-9]+\b`)
 	tagRe := regexp.MustCompile(`\b[BN][1-9]\b`)
