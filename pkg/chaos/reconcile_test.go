@@ -1,6 +1,9 @@
 package chaos_test
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"testing"
@@ -260,4 +263,76 @@ func TestValidateReportReconciliationRejectsDrift(t *testing.T) {
 			t.Fatalf("expected error when provenance.engine_version is empty")
 		}
 	})
+}
+
+func findChaosRepoRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("could not locate go.mod above %s", dir)
+		}
+		dir = parent
+	}
+}
+
+func TestCommittedBenchmarksReconcileAndProvenance(t *testing.T) {
+	root := findChaosRepoRoot(t)
+	cases := []struct {
+		file   string
+		driver string
+	}{
+		{file: filepath.Join("benchmarks", "sqlite-100k-sigkill.json"), driver: "sqlite"},
+		{file: filepath.Join("benchmarks", "postgres-100k-sigkill.json"), driver: "postgres"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.driver, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join(root, tc.file))
+			if err != nil {
+				t.Fatalf("read %s: %v", tc.file, err)
+			}
+			var rep chaos.Report
+			if err := json.Unmarshal(raw, &rep); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.file, err)
+			}
+			if rep.Driver != tc.driver {
+				t.Errorf("%s: driver=%q, want %q", tc.file, rep.Driver, tc.driver)
+			}
+			if !rep.Verified {
+				t.Errorf("%s: verified must be true", tc.file)
+			}
+			if rep.TotalOperations != 100_000 {
+				t.Errorf("%s: total_operations=%d, want 100000", tc.file, rep.TotalOperations)
+			}
+			if rep.OverdraftsLeaked != 0 {
+				t.Errorf("%s: overdrafts_leaked=%d, want 0", tc.file, rep.OverdraftsLeaked)
+			}
+			if rep.DuplicatePostings != 0 {
+				t.Errorf("%s: duplicate_postings=%d, want 0", tc.file, rep.DuplicatePostings)
+			}
+			if rep.BrokenHashes != 0 {
+				t.Errorf("%s: broken_hashes=%d, want 0", tc.file, rep.BrokenHashes)
+			}
+			if rep.LeakedPendingMinor != 0 {
+				t.Errorf("%s: leaked_pending_minor=%d, want 0", tc.file, rep.LeakedPendingMinor)
+			}
+			if rep.ConservationDriftMinor != 0 {
+				t.Errorf("%s: conservation_drift_minor=%d, want 0", tc.file, rep.ConservationDriftMinor)
+			}
+			if err := chaos.ValidateReportReconciliation(rep); err != nil {
+				t.Errorf("%s: ValidateReportReconciliation failed: %v", tc.file, err)
+			}
+			if err := chaos.ValidateCommittedProvenance(rep); err != nil {
+				t.Errorf("%s: ValidateCommittedProvenance failed: %v", tc.file, err)
+			}
+		})
+	}
 }

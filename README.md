@@ -1,6 +1,6 @@
 # ledger-double-entry
 
-Double-entry accounting, two-phase authorization holds, and SHA-256 hash-chained journal engine in pure Go (`CGO_ENABLED=0`, `go.mod` `1.24`), backed by SQLite WAL (`modernc.org/sqlite`) and PostgreSQL (`pgx/v5`; SQL schema targets PostgreSQL `14+` primitives, verified locally via `./scripts/verify.sh` across PostgreSQL `14–17` Docker containers).
+Double-entry accounting, two-phase authorization holds, and SHA-256 hash-chained journal engine in pure Go (`CGO_ENABLED=0`, `go.mod` `1.24`), backed by SQLite WAL (`modernc.org/sqlite`) and PostgreSQL (`pgx/v5`; SQL schema targets PostgreSQL `14+` primitives, verified locally via `./scripts/verify.sh` across PostgreSQL `14–17` Docker containers and a live `100,000`-op `SIGKILL` chaos run on PostgreSQL `17.12`).
 
 > **Scope, Authentication & Failure-Model Boundaries:**
 > - **Unauthenticated local loopback engine:** `ledgerd` is a local library and loopback HTTP/JSON daemon (`127.0.0.1` by default, requiring `--allow-non-loopback` to bind elsewhere). It has **no built-in authentication**, and it is **not hardened or benchmarked for direct internet or production exposure**. `tenant_id` is a data-partitioning namespace rather than an authentication or authorization boundary; callers deploying `ledgerd` beyond single-user loopback must place authentication, access control, and TLS termination in front of it.
@@ -28,7 +28,7 @@ Most application ledgers fail under concurrency or server process crashes in one
 ledger-double-entry/
 ├── api/openapi.yaml              # OpenAPI 3.1.0 HTTP/JSON wire specification
 ├── assets/                       # Light & dark engineering plates + SIL OFL 1.1 font notices (FONTS.md)
-├── benchmarks/                   # Recorded 100,000-op SIGKILL chaos artifacts (SQLite WAL & PostgreSQL 18.6)
+├── benchmarks/                   # Recorded 100,000-op SIGKILL chaos artifacts (SQLite WAL & PostgreSQL 17.12)
 ├── cmd/
 │   ├── ledgerd/main.go           # Loopback-first (127.0.0.1) unauthenticated HTTP/JSON server
 │   └── ledgerctl/                # CLI: migrate | verify-chain | trial-balance | chaos-bench
@@ -44,21 +44,21 @@ ledger-double-entry/
 
 ## Measured Two `100,000`-Operation `SIGKILL` Chaos Runs (`25` `SIGKILL`s Total)
 
-Two separate `100,000`-operation runs (`25` `SIGKILL`s total) driving a live `ledgerd` child process over loopback HTTP/1.1 keep-alive (`32` concurrent workers across `64` guarded `enforce_non_negative = true` wallets) while killing `ledgerd` mid-flight with `SIGKILL` (`benchmarks/sqlite-100k-sigkill.json` and `benchmarks/postgres-100k-sigkill.json`). Run `./scripts/verify.sh` locally (with optional `--offline`, `--pg-matrix`, `--chaos-sqlite`, and `--chaos-postgres` flags) to reproduce formatting, `go vet`, `CGO_ENABLED=0` static builds, `go test -race -count=1 ./...`, the PostgreSQL `14–17` Docker matrix, and both `100,000`-operation `SIGKILL` chaos suites:
+Two separate `100,000`-operation runs (`25` `SIGKILL`s total) recorded on `go1.24.13 linux/amd64` (`CGO_ENABLED=0`, `16` CPUs) driving a live `ledgerd` child process over loopback HTTP/1.1 keep-alive (`32` concurrent workers across `64` guarded `enforce_non_negative = true` wallets) while killing `ledgerd` mid-flight with `SIGKILL` (`benchmarks/sqlite-100k-sigkill.json` and `benchmarks/postgres-100k-sigkill.json`). Run `./scripts/verify.sh` locally (with optional `--offline`, `--pg-matrix`, `--chaos-sqlite`, and `--chaos-postgres` flags) to reproduce formatting, `go vet`, `CGO_ENABLED=0` static builds, `go test -race -count=1 ./...`, the PostgreSQL `14–17` Docker matrix, and both `100,000`-operation `SIGKILL` chaos suites:
 
-| Metric | SQLite WAL (`15` `SIGKILL`s) | Live PostgreSQL `18.6` (`10` `SIGKILL`s) |
+| Metric | SQLite WAL `3.49.1` (`15` `SIGKILL`s) | Live PostgreSQL `17.12` (`10` `SIGKILL`s) |
 |---|---|---|
-| Total concurrent operations | `100,000` (`29.21 s` / `29,208 ms`) | `100,000` (`78.61 s` / `78,613 ms`, synchronous WAL `fsync=on`) |
-| Sustained / Peak window throughput | `3,423 ops/s` / `5,393 ops/s` (`2,742–5,393 ops/s` across `20` windows) | `1,272 ops/s` / `2,540 ops/s` (`758–2,540 ops/s` across `20` windows) |
-| Client latency (`p50` / `p95` / `p99`) | `7.7 ms` / `17.6 ms` / `21.9 ms` | `16.6 ms` / `72.8 ms` / `138.3 ms` |
-| Live `SIGKILL` recovery (`median` / `max`) | `15` kills (`14 ms` median / `16 ms` max) | `10` kills (`34 ms` median / `80 ms` max) |
+| Total concurrent operations | `100,000` (`23.24 s` / `23,235 ms`) | `100,000` (`414.87 s` / `414,872 ms`, `postgres:17-alpine` synchronous WAL `fsync=on`) |
+| Sustained / Peak window throughput | `4,303 ops/s` / `5,364 ops/s` (`2,704–5,364 ops/s` across `20` windows) | `241 ops/s` / `1,486 ops/s` (`32–1,486 ops/s` across `20` windows) |
+| Client latency (`p50` / `p95` / `p99`) | `6.3 ms` / `13.4 ms` / `20.8 ms` (`mean 7.4 ms`, `window p50 med 6.2 ms`) | `32.8 ms` / `333.0 ms` / `1,079.7 ms` (`mean 132.5 ms`, `window p50 med 45.8 ms`) |
+| Live `SIGKILL` recovery (`median` / `max`) | `15` kills (`7 ms` median / `21 ms` max) | `10` kills (`18 ms` median / `28 ms` max) |
 | Recorded operation mix | `83,000` transfers · `8,000` partial captures · `2,500` voids · `2,500` swept TTL · `4,000` `422` | `83,000` transfers · `8,000` partial captures · `2,500` voids · `2,500` swept TTL · `4,000` `422` |
-| Idempotent replays (`scheduled` + `recorded mid-SIGKILL`) | `3,336` (`3,334` scheduled + `2` recorded mid-`SIGKILL` replays) | `3,337` (`3,334` scheduled + `3` recorded mid-`SIGKILL` replays) |
-| Dropped-socket HTTP retries | `1,944` | `2,831` |
-| Hash-chained journal entries (`head_seq`) | `96,001` (`1cd78736c46f...561c`) | `96,001` (`d207274eb998...e64d`) |
+| Idempotent replays (`scheduled` + `recorded mid-SIGKILL`) | `3,341` (`3,334` scheduled + `7` recorded mid-`SIGKILL` replays) | `3,367` (`3,334` scheduled + `33` recorded mid-`SIGKILL` replays) |
+| Dropped-socket HTTP retries | `735` | `2,124` |
+| Hash-chained journal entries (`head_seq`) | `96,001` (`41c77bfee93a...d2a6`) | `96,001` (`24336e4ff295...09eb`) |
 | **Overdrafts / Duplicates / Broken hashes / Drift** | **`0` / `0` / `0` / `0 cents ($0.00)`** | **`0` / `0` / `0` / `0 cents ($0.00)`** |
 
-- **Benchmark counter notes:** `crash_recovery_replays` (`2` on SQLite, `3` on PostgreSQL `18.6`) are properties of those specific recorded runs—counting how many `SIGKILL`s landed inside the microsecond post-commit / pre-response window—rather than deterministic constants (reruns may observe `0`, `1`, or more depending on OS scheduling). `expired_holds_swept: 2,500` is the recorded outcome for the `2,500` short-TTL holds scheduled in each `100,000`-op run, drained at the end of the run (`SweepUntilDrained`).
+- **Benchmark counter & reconciliation notes:** `crash_recovery_replays` (`7` on SQLite, `33` on PostgreSQL `17.12`) are properties of those specific recorded runs—counting how many `SIGKILL`s landed inside the microsecond post-commit / pre-response window—rather than deterministic constants (reruns may observe `0`, `1`, or more depending on OS scheduling). `expired_holds_swept: 2,500` is the recorded outcome for the `2,500` short-TTL holds scheduled in each `100,000`-op run, drained at the end of the run (`SweepUntilDrained`). Both artifacts record full `provenance`, per-window latency quartiles (`min`/`p25`/`p50`/`p75`/`p95`/`p99`/`max`/`mean`), `window_p50_median_us`, and exact per-window `count_le_headline_p50` / `count_lt_headline_p50` counts so pooled `p50_latency_us` reconciles directly against window distributions even under bimodal mutex contention or containerized PostgreSQL checkpoint bursts (`pkg/chaos/reconcile.go`).
 
 ### Trade-offs & What Did Not Work
 
@@ -99,4 +99,4 @@ go run ./cmd/ledgerctl verify-chain --driver sqlite --dsn ./ledger.db --tenant d
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Embedded figure typefaces (`Instrument Serif`, `Inter Tight`, `IBM Plex Mono`) in `assets/*.svg` are licensed under the SIL Open Font License 1.1 — see [assets/FONTS.md](assets/FONTS.md).
+MIT — see [LICENSE](LICENSE). Embedded figure typefaces (`Instrument Serif`, `Inter Tight`, `LDE Mono` — subset derived from IBM Plex Mono) in `assets/*.svg` are licensed under the SIL Open Font License 1.1 — see [assets/FONTS.md](assets/FONTS.md).

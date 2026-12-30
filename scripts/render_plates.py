@@ -215,6 +215,11 @@ def short_hash_tip(head_hash: str) -> str:
     return f"{h[:10]}..{h[-4:]}"
 
 
+def fmt_seconds_2dp(elapsed_ms: int) -> str:
+    hundredths = (elapsed_ms + 5) // 10
+    return f"{hundredths // 100}.{hundredths % 100:02d} s"
+
+
 def render_svg(
     theme: str,
     sq: dict,
@@ -277,8 +282,8 @@ def render_svg(
     sq_p95_ms = int(sq["p95_latency_us"]) / 1000.0
     pg_p50_ms = int(pg["p50_latency_us"]) / 1000.0
     pg_p95_ms = int(pg["p95_latency_us"]) / 1000.0
-    sq_sec = int(sq["elapsed_ms"]) / 1000.0
-    pg_sec = int(pg["elapsed_ms"]) / 1000.0
+    sq_sec_str = fmt_seconds_2dp(int(sq["elapsed_ms"]))
+    pg_sec_str = fmt_seconds_2dp(int(pg["elapsed_ms"]))
     sq_rec_med = int(sq["recovery_median_ms"])
     pg_rec_med = int(pg["recovery_median_ms"])
 
@@ -443,8 +448,8 @@ def render_svg(
     )
 
     kpis = [
-        ("SQLite 100k sust.", f"{sq_ops:,} ops/s ({sq_sec:.2f} s)", pal["ink"]),
-        (f"PG {pg_ver} 100k sust.", f"{pg_ops:,} ops/s ({pg_sec:.2f} s)", pal["ink"]),
+        ("SQLite 100k sust.", f"{sq_ops:,} ops/s ({sq_sec_str})", pal["ink"]),
+        (f"PG {pg_ver} 100k sust.", f"{pg_ops:,} ops/s ({pg_sec_str})", pal["ink"]),
         ("SIGKILLs (SQ / PG)", f"{sq_kills} ({sq_rec_med} ms) / {pg_kills} ({pg_rec_med} ms)", pal["ink"]),
         ("Journal head seq", f'{int(sq["head_seq"]):,} / {int(pg["head_seq"]):,}', pal["ink"]),
         (
@@ -504,8 +509,14 @@ def validate_generated_svg(svg_text: str, label: str) -> None:
     ET.fromstring(svg_text.encode("utf-8"))
     if "<!--" in svg_text:
         raise ValueError(f"{label}: XML comments are disallowed; use <metadata> for notices")
-    if "IBM Plex Mono" in svg_text.split("</style>", 1)[0]:
+    m = re.search(r"<style>(.*?)</style>", svg_text, flags=re.DOTALL)
+    if not m:
+        raise ValueError(f"{label}: missing <style> section")
+    style_body = m.group(1)
+    if "IBM Plex Mono" in style_body:
         raise ValueError(f"{label}: embedded @font-face/CSS must use LDE Mono, not IBM Plex Mono")
+    if '"LDE Mono"' not in style_body:
+        raise ValueError(f"{label}: embedded @font-face/CSS must reference LDE Mono")
     urls = URL_RE.findall(svg_text)
     bad = [u for u in urls if u != "http://www.w3.org/2000/svg"]
     if bad:

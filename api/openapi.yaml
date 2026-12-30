@@ -4,7 +4,7 @@ info:
   version: 1.0.0
   description: >
     Double-entry accounting and two-phase pending-hold engine (int64 minor units only; survives
-    SIGKILL of the server process across tested SQLite WAL and PostgreSQL 17/18.6 workloads).
+    SIGKILL of the server process across tested SQLite WAL and PostgreSQL 14–17 workloads).
     SCOPE & SECURITY: ledgerd is an unauthenticated local loopback daemon (127.0.0.1 by default),
     not hardened or benchmarked for direct internet exposure. tenant_id is a data-partitioning
     namespace rather than an authentication or authorization boundary; callers deploying ledgerd

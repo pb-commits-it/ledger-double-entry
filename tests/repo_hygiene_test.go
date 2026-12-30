@@ -2,7 +2,9 @@ package tests
 
 import (
 	"bytes"
+	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"io"
@@ -12,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/pb-commits-it/ledger-double-entry/pkg/chaos"
 )
 
 func findRepoRoot(t *testing.T) string {
@@ -142,6 +146,48 @@ func TestNoInternalFactoryLabels(t *testing.T) {
 	}
 }
 
+func formatWithCommas(v int64) string {
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	s := fmt.Sprintf("%d", v)
+	n := len(s)
+	if n <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var out strings.Builder
+	if neg {
+		out.WriteByte('-')
+	}
+	rem := n % 3
+	if rem == 0 {
+		rem = 3
+	}
+	out.WriteString(s[:rem])
+	for i := rem; i < n; i += 3 {
+		out.WriteByte(',')
+		out.WriteString(s[i : i+3])
+	}
+	return out.String()
+}
+
+func loadBenchReport(t *testing.T, path string) chaos.Report {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var rep chaos.Report
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("unmarshal %s: %v", path, err)
+	}
+	return rep
+}
+
 func TestFontLicenseAndSVGHygiene(t *testing.T) {
 	root := findRepoRoot(t)
 
@@ -151,6 +197,19 @@ func TestFontLicenseAndSVGHygiene(t *testing.T) {
 	}
 	if !strings.Contains(string(fontsBytes), `Reserved Font Name "Plex"`) {
 		t.Errorf(`assets/FONTS.md must include upstream SIL OFL notice with Reserved Font Name "Plex"`)
+	}
+
+	sq := loadBenchReport(t, filepath.Join(root, "benchmarks", "sqlite-100k-sigkill.json"))
+	pg := loadBenchReport(t, filepath.Join(root, "benchmarks", "postgres-100k-sigkill.json"))
+
+	expectedTokens := []string{
+		fmt.Sprintf("%s ops/s", formatWithCommas(sq.ThroughputOpsPerSec)),
+		fmt.Sprintf("%s ops/s", formatWithCommas(pg.ThroughputOpsPerSec)),
+		fmt.Sprintf("p50 %.1f ms / p95 %.1f ms", float64(sq.P50LatencyUs)/1000.0, float64(sq.P95LatencyUs)/1000.0),
+		fmt.Sprintf("p50 %.1f ms / p95 %.1f ms", float64(pg.P50LatencyUs)/1000.0, float64(pg.P95LatencyUs)/1000.0),
+		fmt.Sprintf("%s / %s", formatWithCommas(int64(sq.HeadSeq)), formatWithCommas(int64(pg.HeadSeq))),
+		fmt.Sprintf("SQ TIP %s..%s", strings.ToUpper(sq.HeadHash[:10]), strings.ToUpper(sq.HeadHash[len(sq.HeadHash)-4:])),
+		fmt.Sprintf("PG TIP %s..%s", strings.ToUpper(pg.HeadHash[:10]), strings.ToUpper(pg.HeadHash[len(pg.HeadHash)-4:])),
 	}
 
 	urlRe := regexp.MustCompile(`https?://[^\s"'<>)]+`)
@@ -163,6 +222,7 @@ func TestFontLicenseAndSVGHygiene(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
+		text := string(raw)
 		dec := xml.NewDecoder(bytes.NewReader(raw))
 		for {
 			_, err := dec.Token()
@@ -174,9 +234,33 @@ func TestFontLicenseAndSVGHygiene(t *testing.T) {
 				break
 			}
 		}
-		for _, u := range urlRe.FindAllString(string(raw), -1) {
+		if strings.Contains(text, "<!--") {
+			t.Errorf("%s must not contain XML comments; embed notices in <metadata>", rel)
+		}
+		if !strings.Contains(text, "<metadata>") || !strings.Contains(text, "SIL OPEN FONT LICENSE Version 1.1") {
+			t.Errorf("%s must include SIL OFL 1.1 notice inside <metadata>", rel)
+		}
+		styleStart := strings.Index(text, "<style>")
+		styleEnd := strings.Index(text, "</style>")
+		if styleStart < 0 || styleEnd <= styleStart {
+			t.Errorf("%s missing <style>...</style> block", rel)
+		} else {
+			stylePart := text[styleStart:styleEnd]
+			if strings.Contains(stylePart, "IBM Plex Mono") {
+				t.Errorf(`%s @font-face/CSS must not reference Reserved Font Name "IBM Plex Mono"`, rel)
+			}
+			if !strings.Contains(stylePart, `"LDE Mono"`) {
+				t.Errorf(`%s @font-face/CSS must reference renamed subset "LDE Mono"`, rel)
+			}
+		}
+		for _, u := range urlRe.FindAllString(text, -1) {
 			if u != "http://www.w3.org/2000/svg" {
 				t.Errorf("%s contains disallowed external URL %q", rel, u)
+			}
+		}
+		for _, tok := range expectedTokens {
+			if !strings.Contains(text, tok) {
+				t.Errorf("%s missing benchmark parity token %q", rel, tok)
 			}
 		}
 	}
