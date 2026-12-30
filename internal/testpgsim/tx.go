@@ -105,6 +105,46 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 		}
 		return pgconn.NewCommandTag("INSERT 0 1"), nil
 
+	case strings.HasPrefix(norm, "insert into tenant_outbox_heads"):
+		if strings.Contains(norm, "select tenant_id, 0, $1 from tenant_heads") {
+			var h [32]byte
+			copy(h[:], args[0].([]byte))
+			for tID := range t.working.heads {
+				if _, ok := t.working.outboxHeads[tID]; !ok {
+					t.working.outboxHeads[tID] = outboxHeadRec{lastEventSeq: 0, lastEventHash: h}
+				}
+			}
+		} else {
+			tID := args[0].(string)
+			if _, ok := t.working.outboxHeads[tID]; !ok {
+				var h [32]byte
+				copy(h[:], args[1].([]byte))
+				t.working.outboxHeads[tID] = outboxHeadRec{lastEventSeq: 0, lastEventHash: h}
+			}
+		}
+		return pgconn.NewCommandTag("INSERT 0 1"), nil
+
+	case strings.HasPrefix(norm, "insert into outbox_events"):
+		return t.execInsertOutboxEvent(args)
+
+	case strings.HasPrefix(norm, "update tenant_outbox_heads set last_event_seq"):
+		tID := args[2].(string)
+		var h [32]byte
+		copy(h[:], args[1].([]byte))
+		t.working.outboxHeads[tID] = outboxHeadRec{lastEventSeq: args[0].(int64), lastEventHash: h}
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+
+	case strings.HasPrefix(norm, "insert into outbox_consumers"):
+		tID, cID, ackSeq, updNs := args[0].(string), args[1].(string), args[2].(int64), args[3].(int64)
+		k := key2(tID, cID)
+		prev := t.working.outboxConsumers[k]
+		if ackSeq > prev.lastAckedSeq {
+			prev.lastAckedSeq = ackSeq
+		}
+		prev.updatedNs = updNs
+		t.working.outboxConsumers[k] = prev
+		return pgconn.NewCommandTag("INSERT 0 1"), nil
+
 	case strings.HasPrefix(norm, "insert into tenant_schema_watermarks"):
 		if strings.Contains(norm, "where tenant_id = $1") {
 			tID := args[0].(string)
@@ -258,8 +298,10 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 		strings.HasPrefix(norm, "update fx_conversions"), strings.HasPrefix(norm, "delete from fx_conversions"),
 		strings.HasPrefix(norm, "update journal_entry_effective_dates"), strings.HasPrefix(norm, "delete from journal_entry_effective_dates"),
 		strings.HasPrefix(norm, "update tenant_schema_watermarks"), strings.HasPrefix(norm, "delete from tenant_schema_watermarks"),
+		strings.HasPrefix(norm, "update outbox_events"), strings.HasPrefix(norm, "delete from outbox_events"),
+		strings.HasPrefix(norm, "delete from tenant_outbox_heads"),
 		strings.HasPrefix(norm, "truncate"):
-		if t.working.triggersEnabled {
+		if t.working.triggersEnabled && !strings.HasPrefix(norm, "delete from tenant_outbox_heads") {
 			return pgconn.CommandTag{}, pgImmutableViolation("ledger table is append-only")
 		}
 		return t.execTamperOnly(norm, args)

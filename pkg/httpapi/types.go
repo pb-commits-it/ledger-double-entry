@@ -106,3 +106,9 @@ type cancelScheduleReq struct {
 	TenantID       string `json:"tenant_id"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
+
+type outboxAckReq struct {
+	TenantID   string `json:"tenant_id"`
+	ConsumerID string `json:"consumer_id"`
+	AckSeq     uint64 `json:"ack_seq"`
+}

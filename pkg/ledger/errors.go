@@ -45,4 +45,6 @@ var (
 	ErrScheduleNotPending = errors.New("ledger: scheduled entry is no longer pending")
 	// ErrSequenceOutOfRange indicates a requested journal sequence number does not exist for the tenant.
 	ErrSequenceOutOfRange = errors.New("ledger: journal sequence number out of range")
+	// ErrOutboxSeqOutOfRange indicates an outbox acknowledgement sequence exceeds the tenant outbox head.
+	ErrOutboxSeqOutOfRange = errors.New("ledger: outbox acknowledgement sequence exceeds head_event_seq")
 )

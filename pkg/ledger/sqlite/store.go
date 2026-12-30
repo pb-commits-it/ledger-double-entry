@@ -70,6 +70,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 	); err != nil {
 		return fmt.Errorf("backfill sqlite schema watermarks: %w", err)
 	}
+	zeroHash := make([]byte, 32)
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO tenant_outbox_heads (tenant_id, last_event_seq, last_event_hash)
+		 SELECT tenant_id, 0, ? FROM tenant_heads`,
+		zeroHash,
+	); err != nil {
+		return fmt.Errorf("backfill sqlite outbox heads: %w", err)
+	}
 	return nil
 }
 
@@ -111,7 +119,19 @@ func (s *Store) CreateAccount(ctx context.Context, req ledger.CreateAccountReq) 
 		if isUniqueViolation(err) {
 			return ledger.ErrAccountExists
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		created := ledger.Account{
+			TenantID:           validReq.TenantID,
+			AccountID:          validReq.AccountID,
+			Name:               validReq.Name,
+			Currency:           validReq.Currency,
+			NormalSide:         validReq.NormalSide,
+			EnforceNonNegative: validReq.EnforceNonNegative,
+			CreatedAt:          time.Unix(0, nowNs).UTC(),
+		}
+		return appendOutboxEventSQLite(ctx, conn, validReq.TenantID, ledger.EventAccountCreated, validReq.AccountID, 0, nowNs, created)
 	})
 	if err != nil {
 		return ledger.Account{}, err
@@ -222,6 +242,12 @@ func (s *Store) PostTransfer(ctx context.Context, cmd ledger.PostCommand) (ledge
 			`INSERT INTO idempotency_keys (tenant_id, idem_key, op_type, request_hash, response_json, created_ns)
 			 VALUES (?, ?, ?, ?, ?, ?)`,
 			validCmd.TenantID, validCmd.IdempotencyKey, ledger.EntryTransfer, reqHash[:], string(respBytes), entry.CommittedAt.UnixNano(),
+		); err != nil {
+			return err
+		}
+		if err := appendOutboxEventSQLite(
+			ctx, conn, validCmd.TenantID, ledger.EventTransferPosted, entry.EntryID,
+			entry.Seq, entry.CommittedAt.UnixNano(), entry,
 		); err != nil {
 			return err
 		}

@@ -117,6 +117,12 @@ func (s *Store) CaptureHold(ctx context.Context, cmd ledger.CaptureCommand) (led
 		); err != nil {
 			return err
 		}
+		if err := appendOutboxEventPG(
+			ctx, tx, validCmd.TenantID, ledger.EventHoldCaptured, hr.holdID,
+			entry.Seq, entry.CommittedAt.UnixNano(), entry,
+		); err != nil {
+			return err
+		}
 		result = entry
 		return nil
 	})

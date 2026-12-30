@@ -129,21 +129,47 @@ type scheduledRec struct {
 	updatedNs      int64
 }
 
+type outboxHeadRec struct {
+	lastEventSeq  int64
+	lastEventHash [32]byte
+}
+
+type outboxEventRec struct {
+	tenantID      string
+	eventSeq      int64
+	eventID       string
+	eventType     string
+	resourceID    string
+	journalSeq    int64
+	payloadJSON   string
+	prevEventHash []byte
+	eventHash     []byte
+	committedNs   int64
+}
+
+type outboxConsumerRec struct {
+	lastAckedSeq int64
+	updatedNs    int64
+}
+
 type dbState struct {
 	migrated         bool
 	triggersEnabled  bool
 	heads            map[string]tenantHeadRec
 	schemaWatermarks map[string]int64
+	outboxHeads      map[string]outboxHeadRec
 	accounts         map[string]accountRec // key: tenant + "\x00" + accountID
 	entries          map[string][]journalRec
 	postings         map[string][]postingRec
 	fxConversions    map[string][]fxConvRec
 	effectiveDates   map[string][]effectiveDateRec
-	holds            map[string]holdRec      // key: tenant + "\x00" + holdID
-	holdIdems        map[string]string       // key: tenant + "\x00" + idemKey -> holdID
-	scheduled        map[string]scheduledRec // key: tenant + "\x00" + scheduleID
-	scheduledIdems   map[string]string       // key: tenant + "\x00" + idemKey -> scheduleID
-	idems            map[string]idemRec      // key: tenant + "\x00" + idemKey
+	outboxEvents     map[string][]outboxEventRec
+	outboxConsumers  map[string]outboxConsumerRec // key: tenant + "\x00" + consumerID
+	holds            map[string]holdRec           // key: tenant + "\x00" + holdID
+	holdIdems        map[string]string            // key: tenant + "\x00" + idemKey -> holdID
+	scheduled        map[string]scheduledRec      // key: tenant + "\x00" + scheduleID
+	scheduledIdems   map[string]string            // key: tenant + "\x00" + idemKey -> scheduleID
+	idems            map[string]idemRec           // key: tenant + "\x00" + idemKey
 }
 
 func cloneState(src *dbState) *dbState {
@@ -152,11 +178,14 @@ func cloneState(src *dbState) *dbState {
 		triggersEnabled:  src.triggersEnabled,
 		heads:            make(map[string]tenantHeadRec, len(src.heads)),
 		schemaWatermarks: make(map[string]int64, len(src.schemaWatermarks)),
+		outboxHeads:      make(map[string]outboxHeadRec, len(src.outboxHeads)),
 		accounts:         make(map[string]accountRec, len(src.accounts)),
 		entries:          make(map[string][]journalRec, len(src.entries)),
 		postings:         make(map[string][]postingRec, len(src.postings)),
 		fxConversions:    make(map[string][]fxConvRec, len(src.fxConversions)),
 		effectiveDates:   make(map[string][]effectiveDateRec, len(src.effectiveDates)),
+		outboxEvents:     make(map[string][]outboxEventRec, len(src.outboxEvents)),
+		outboxConsumers:  make(map[string]outboxConsumerRec, len(src.outboxConsumers)),
 		holds:            make(map[string]holdRec, len(src.holds)),
 		holdIdems:        make(map[string]string, len(src.holdIdems)),
 		scheduled:        make(map[string]scheduledRec, len(src.scheduled)),
@@ -168,6 +197,9 @@ func cloneState(src *dbState) *dbState {
 	}
 	for k, v := range src.schemaWatermarks {
 		dst.schemaWatermarks[k] = v
+	}
+	for k, v := range src.outboxHeads {
+		dst.outboxHeads[k] = v
 	}
 	for k, v := range src.accounts {
 		dst.accounts[k] = v
@@ -208,6 +240,18 @@ func cloneState(src *dbState) *dbState {
 			dst.effectiveDates[k] = cp
 		}
 	}
+	for k, list := range src.outboxEvents {
+		if src.triggersEnabled {
+			dst.outboxEvents[k] = list[:len(list):len(list)]
+		} else {
+			cp := make([]outboxEventRec, len(list))
+			copy(cp, list)
+			dst.outboxEvents[k] = cp
+		}
+	}
+	for k, v := range src.outboxConsumers {
+		dst.outboxConsumers[k] = v
+	}
 	for k, v := range src.holds {
 		dst.holds[k] = v
 	}
@@ -238,11 +282,14 @@ func NewPool(opts Options) *Pool {
 			triggersEnabled:  true,
 			heads:            make(map[string]tenantHeadRec),
 			schemaWatermarks: make(map[string]int64),
+			outboxHeads:      make(map[string]outboxHeadRec),
 			accounts:         make(map[string]accountRec),
 			entries:          make(map[string][]journalRec),
 			postings:         make(map[string][]postingRec),
 			fxConversions:    make(map[string][]fxConvRec),
 			effectiveDates:   make(map[string][]effectiveDateRec),
+			outboxEvents:     make(map[string][]outboxEventRec),
+			outboxConsumers:  make(map[string]outboxConsumerRec),
 			holds:            make(map[string]holdRec),
 			holdIdems:        make(map[string]string),
 			scheduled:        make(map[string]scheduledRec),

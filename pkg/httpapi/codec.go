@@ -109,7 +109,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		errors.Is(err, ledger.ErrCurrencyMismatch),
 		errors.Is(err, ledger.ErrCaptureExceedsHold),
 		errors.Is(err, ledger.ErrHoldExpired),
-		errors.Is(err, ledger.ErrAmountOverflow):
+		errors.Is(err, ledger.ErrAmountOverflow),
+		errors.Is(err, ledger.ErrOutboxSeqOutOfRange):
 		writeErr(w, http.StatusUnprocessableEntity, "unprocessable_entity", err.Error())
 	case errors.Is(err, ledger.ErrInvalidInput), errors.Is(err, ledger.ErrInvalidAmount):
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())

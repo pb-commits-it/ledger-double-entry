@@ -460,6 +460,68 @@ func NewHandlerWithOptions(eng ledger.Engine, opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, bundle)
 	})
 
+	mux.HandleFunc("GET /v1/outbox", func(w http.ResponseWriter, r *http.Request) {
+		obEng, ok := eng.(ledger.OutboxEngine)
+		if !ok {
+			writeDomainError(w, ledger.ErrNotImplemented)
+			return
+		}
+		q := r.URL.Query()
+		req := ledger.OutboxReadRequest{
+			TenantID:   resolveTenantQuery(r),
+			ConsumerID: strings.TrimSpace(q.Get("consumer_id")),
+		}
+		if raw := strings.TrimSpace(q.Get("after_seq")); raw != "" {
+			v, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "bad_request", "invalid after_seq query parameter")
+				return
+			}
+			req.AfterSeq = v
+		}
+		if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v <= 0 {
+				writeErr(w, http.StatusBadRequest, "bad_request", "invalid limit query parameter")
+				return
+			}
+			req.Limit = v
+		}
+		if rawTypes := q["event_type"]; len(rawTypes) > 0 {
+			for _, rt := range rawTypes {
+				for _, part := range strings.Split(rt, ",") {
+					if trimmed := strings.TrimSpace(part); trimmed != "" {
+						req.EventTypes = append(req.EventTypes, trimmed)
+					}
+				}
+			}
+		}
+		page, err := obEng.ReadOutbox(r.Context(), req)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, page)
+	})
+
+	mux.HandleFunc("POST /v1/outbox/ack", func(w http.ResponseWriter, r *http.Request) {
+		obEng, ok := eng.(ledger.OutboxEngine)
+		if !ok {
+			writeDomainError(w, ledger.ErrNotImplemented)
+			return
+		}
+		var req outboxAckReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		cp, err := obEng.AckOutbox(r.Context(), req.TenantID, req.ConsumerID, req.AckSeq)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, cp)
+	})
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !enforceLoopbackAndCSRFGuards(w, r, opts) {
 			return

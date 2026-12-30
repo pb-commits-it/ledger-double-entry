@@ -131,7 +131,50 @@ func (t *simTx) execInsertScheduled(args []any) (pgconn.CommandTag, error) {
 	return pgconn.NewCommandTag("INSERT 0 1"), nil
 }
 
+func (t *simTx) execInsertOutboxEvent(args []any) (pgconn.CommandTag, error) {
+	tID := args[0].(string)
+	evSeq, evID := args[1].(int64), args[2].(string)
+	for _, existing := range t.working.outboxEvents[tID] {
+		if existing.eventSeq == evSeq {
+			return pgconn.CommandTag{}, pgUniqueViolation("outbox_events_pkey")
+		}
+		if existing.eventID == evID {
+			return pgconn.CommandTag{}, pgUniqueViolation("outbox_events_tenant_id_event_id_key")
+		}
+	}
+	prevH := append([]byte(nil), args[7].([]byte)...)
+	evH := append([]byte(nil), args[8].([]byte)...)
+	t.working.outboxEvents[tID] = append(t.working.outboxEvents[tID], outboxEventRec{
+		tenantID:      tID,
+		eventSeq:      evSeq,
+		eventID:       evID,
+		eventType:     args[3].(string),
+		resourceID:    args[4].(string),
+		journalSeq:    args[5].(int64),
+		payloadJSON:   args[6].(string),
+		prevEventHash: prevH,
+		eventHash:     evH,
+		committedNs:   args[9].(int64),
+	})
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+
 func (t *simTx) execTamperOnly(norm string, args []any) (pgconn.CommandTag, error) {
+	if strings.HasPrefix(norm, "delete from tenant_outbox_heads where tenant_id = $1") {
+		delete(t.working.outboxHeads, args[0].(string))
+		return pgconn.NewCommandTag("DELETE 1"), nil
+	}
+	if strings.HasPrefix(norm, "update outbox_events set payload_json = $1, event_hash = $2 where tenant_id = $3 and event_seq = $4") {
+		tID, seq := args[2].(string), args[3].(int64)
+		list := t.working.outboxEvents[tID]
+		for i := range list {
+			if list[i].eventSeq == seq {
+				list[i].payloadJSON = args[0].(string)
+				list[i].eventHash = append([]byte(nil), args[1].([]byte)...)
+			}
+		}
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	}
 	if strings.HasPrefix(norm, "update journal_entry_effective_dates set effective_ns = $1 where tenant_id = $2 and entry_seq = $3") {
 		tID, seq := args[1].(string), args[2].(int64)
 		list := t.working.effectiveDates[tID]

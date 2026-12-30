@@ -133,6 +133,49 @@ func (t *simTx) Query(ctx context.Context, sqlStr string, args ...any) (pgx.Rows
 		}
 		return t.trackRows(out)
 
+	case strings.Contains(norm, "from outbox_events where tenant_id = $1 and event_seq > $2"):
+		tID, afterSeq := args[0].(string), args[1].(int64)
+		var filterTypes []string
+		var limit int
+		if strings.Contains(norm, "event_type = any($3)") {
+			filterTypes = args[2].([]string)
+			limit = args[3].(int)
+		} else {
+			limit = args[2].(int)
+		}
+		list := append([]outboxEventRec(nil), t.working.outboxEvents[tID]...)
+		slices.SortFunc(list, func(a, b outboxEventRec) int { return cmp.Compare(a.eventSeq, b.eventSeq) })
+		var out [][]any
+		for _, r := range list {
+			if r.eventSeq <= afterSeq {
+				continue
+			}
+			if len(filterTypes) > 0 && !slices.Contains(filterTypes, r.eventType) {
+				continue
+			}
+			out = append(out, []any{
+				r.eventSeq, r.eventID, r.eventType, r.resourceID, r.journalSeq,
+				r.payloadJSON, r.prevEventHash, r.eventHash, r.committedNs,
+			})
+			if len(out) >= limit {
+				break
+			}
+		}
+		return t.trackRows(out)
+
+	case strings.Contains(norm, "from outbox_events where tenant_id = $1 order by event_seq asc"):
+		tID := args[0].(string)
+		list := append([]outboxEventRec(nil), t.working.outboxEvents[tID]...)
+		slices.SortFunc(list, func(a, b outboxEventRec) int { return cmp.Compare(a.eventSeq, b.eventSeq) })
+		out := make([][]any, len(list))
+		for i, r := range list {
+			out[i] = []any{
+				r.eventSeq, r.eventID, r.eventType, r.resourceID, r.journalSeq,
+				r.payloadJSON, r.prevEventHash, r.eventHash, r.committedNs,
+			}
+		}
+		return t.trackRows(out)
+
 	case strings.Contains(norm, "from journal_entry_effective_dates where tenant_id = $1"):
 		tID := args[0].(string)
 		list := append([]effectiveDateRec(nil), t.working.effectiveDates[tID]...)
@@ -382,6 +425,32 @@ func (t *simTx) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Ro
 			return &simRow{err: pgx.ErrNoRows}
 		}
 		return &simRow{vals: []any{rec.currency, rec.normalSide, rec.enforceNonNeg, rec.postedDebits, rec.postedCredits, rec.pendingDebits, rec.pendingCredits}}
+
+	case strings.Contains(norm, "from tenant_outbox_heads where tenant_id = $1"):
+		if strings.Contains(norm, "for update") && t.pool.opts.EnforceByteLockOrder {
+			if t.lockStage > 4 {
+				return &simRow{err: pgDeadlockDetected("invalid lock stage before tenant_outbox_heads")}
+			}
+			t.lockStage = 4
+		}
+		rec, ok := t.working.outboxHeads[args[0].(string)]
+		if !ok {
+			return &simRow{err: pgx.ErrNoRows}
+		}
+		if strings.Contains(norm, "select last_event_seq, last_event_hash") {
+			return &simRow{vals: []any{rec.lastEventSeq, rec.lastEventHash[:]}}
+		}
+		return &simRow{vals: []any{rec.lastEventSeq}}
+
+	case strings.Contains(norm, "from outbox_consumers where tenant_id = $1 and consumer_id = $2"):
+		rec, ok := t.working.outboxConsumers[key2(args[0].(string), args[1].(string))]
+		if !ok {
+			return &simRow{err: pgx.ErrNoRows}
+		}
+		if strings.Contains(norm, "select last_acked_seq, updated_ns") {
+			return &simRow{vals: []any{rec.lastAckedSeq, rec.updatedNs}}
+		}
+		return &simRow{vals: []any{rec.lastAckedSeq}}
 
 	case strings.Contains(norm, "from tenant_schema_watermarks where tenant_id = $1"):
 		wm, ok := t.working.schemaWatermarks[args[0].(string)]

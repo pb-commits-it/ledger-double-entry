@@ -167,12 +167,14 @@ func (s *Store) PlaceHold(ctx context.Context, cmd ledger.HoldCommand) (ledger.H
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx,
+		if _, err := tx.Exec(ctx,
 			`INSERT INTO idempotency_keys (tenant_id, idem_key, op_type, request_hash, response_json, created_ns)
 			 VALUES ($1, $2, $3, $4, $5, $6)`,
 			validCmd.TenantID, validCmd.IdempotencyKey, "place_hold", reqHash[:], string(respBytes), nowNs,
-		)
-		return err
+		); err != nil {
+			return err
+		}
+		return appendOutboxEventPG(ctx, tx, validCmd.TenantID, ledger.EventHoldPlaced, validCmd.HoldID, 0, nowNs, result)
 	})
 	if cname, dup := isUniqueViolationPG(err); dup {
 		if existing, ok, rErr := checkIdempotentHoldPG(ctx, s.pool, validCmd.TenantID, validCmd.IdempotencyKey, reqHash); rErr != nil || ok {

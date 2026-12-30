@@ -157,6 +157,12 @@ func (s *Store) PostBatch(ctx context.Context, cmd ledger.BatchCommand) (ledger.
 		); err != nil {
 			return err
 		}
+		if err := appendOutboxEventSQLite(
+			ctx, conn, validCmd.TenantID, ledger.EventBatchPosted, batchID,
+			entries[0].Seq, committedAt.UnixNano(), res,
+		); err != nil {
+			return err
+		}
 		result = res
 		return nil
 	})

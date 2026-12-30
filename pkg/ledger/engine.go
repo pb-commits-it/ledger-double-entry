@@ -131,18 +131,21 @@ type CurrencyTrialBalance struct {
 }
 
 type AuditReceipt struct {
-	TenantID           string                 `json:"tenant_id"`
-	Verified           bool                   `json:"verified"`
-	EntriesChecked     uint64                 `json:"entries_checked"`
-	AccountsChecked    int                    `json:"accounts_checked"`
-	ActiveHoldsChecked int                    `json:"active_holds_checked"`
-	HeadSeq            uint64                 `json:"head_seq"`
-	HeadHash           string                 `json:"head_hash"`
-	MerkleRoot         string                 `json:"merkle_root,omitempty"`
-	CorruptedSeq       uint64                 `json:"corrupted_seq,omitempty"`
-	ViolationReason    string                 `json:"violation_reason,omitempty"`
-	TrialBalances      []CurrencyTrialBalance `json:"trial_balances,omitempty"`
-	CheckedAt          time.Time              `json:"checked_at"`
+	TenantID            string                 `json:"tenant_id"`
+	Verified            bool                   `json:"verified"`
+	EntriesChecked      uint64                 `json:"entries_checked"`
+	AccountsChecked     int                    `json:"accounts_checked"`
+	ActiveHoldsChecked  int                    `json:"active_holds_checked"`
+	HeadSeq             uint64                 `json:"head_seq"`
+	HeadHash            string                 `json:"head_hash"`
+	MerkleRoot          string                 `json:"merkle_root,omitempty"`
+	OutboxEventsChecked uint64                 `json:"outbox_events_checked,omitempty"`
+	OutboxHeadSeq       uint64                 `json:"outbox_head_seq,omitempty"`
+	OutboxHeadHash      string                 `json:"outbox_head_hash,omitempty"`
+	CorruptedSeq        uint64                 `json:"corrupted_seq,omitempty"`
+	ViolationReason     string                 `json:"violation_reason,omitempty"`
+	TrialBalances       []CurrencyTrialBalance `json:"trial_balances,omitempty"`
+	CheckedAt           time.Time              `json:"checked_at"`
 }
 
 // Engine defines the double-entry accounting, two-phase hold, and integrity auditor contract.

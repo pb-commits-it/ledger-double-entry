@@ -158,12 +158,14 @@ func (s *Store) PlaceHold(ctx context.Context, cmd ledger.HoldCommand) (ledger.H
 		if err != nil {
 			return err
 		}
-		_, err = conn.ExecContext(ctx,
+		if _, err := conn.ExecContext(ctx,
 			`INSERT INTO idempotency_keys (tenant_id, idem_key, op_type, request_hash, response_json, created_ns)
 			 VALUES (?, ?, 'place_hold', ?, ?, ?)`,
 			validCmd.TenantID, validCmd.IdempotencyKey, reqHash[:], string(respBytes), nowNs,
-		)
-		return err
+		); err != nil {
+			return err
+		}
+		return appendOutboxEventSQLite(ctx, conn, validCmd.TenantID, ledger.EventHoldPlaced, validCmd.HoldID, 0, nowNs, result)
 	})
 	return result, err
 }

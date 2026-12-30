@@ -320,6 +320,7 @@ type upgradeV01Engine interface {
 	ledger.FXEngine
 	ledger.BatchEngine
 	ledger.ScheduleEngine
+	ledger.OutboxEngine
 }
 
 func runV01UpgradeChecks(t *testing.T, name string, eng upgradeV01Engine, tenant string) {
@@ -393,8 +394,28 @@ func runV01UpgradeChecks(t *testing.T, name string, eng upgradeV01Engine, tenant
 		t.Fatalf("[%s] MaterializeScheduledEntries after upgrade: m=%+v err=%v", name, m, err)
 	}
 
+	// PlaceHold + CaptureHold on upgraded v0.1 tenant without calling CreateAccount.
+	h, err := eng.PlaceHold(ctx, ledger.HoldCommand{
+		TenantID: tenant, HoldID: "v02_h_upgrade", IdempotencyKey: "v02-hold-upgrade",
+		DebitAccountID: "acct_alice_usd", CreditAccountID: "acct_bob_usd",
+		Currency: "USD", AmountMinor: 100, ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("[%s] PlaceHold after upgrade: %v", name, err)
+	}
+	if _, err := eng.CaptureHold(ctx, ledger.CaptureCommand{
+		TenantID: tenant, HoldID: h.HoldID, IdempotencyKey: "v02-cap-upgrade", AmountMinor: 75,
+	}); err != nil {
+		t.Fatalf("[%s] CaptureHold after upgrade: %v", name, err)
+	}
+
+	obPage, err := eng.ReadOutbox(ctx, ledger.OutboxReadRequest{TenantID: tenant, Limit: 100})
+	if err != nil || len(obPage.Events) != 7 || obPage.HeadEventSeq != 7 {
+		t.Fatalf("[%s] ReadOutbox after v0.1 upgrade: page=%+v err=%v", name, obPage, err)
+	}
+
 	rec1, err := eng.VerifyIntegrity(ctx, tenant)
-	if err != nil || !rec1.Verified || rec1.HeadSeq != 8 {
+	if err != nil || !rec1.Verified || rec1.HeadSeq != 9 || rec1.OutboxEventsChecked != 7 {
 		t.Fatalf("[%s] post-upgrade VerifyIntegrity failed: rec=%+v err=%v", name, rec1, err)
 	}
 }
@@ -402,7 +423,7 @@ func runV01UpgradeChecks(t *testing.T, name string, eng upgradeV01Engine, tenant
 func TestUpgradeFromV01Database(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. SQLite file upgraded from authentic v0.1 6-table schema.
+	// 1. SQLite file upgraded from authentic v0.1 6-table schema (Migrate backfill + lazy-init fallback).
 	dbPath := filepath.Join(t.TempDir(), "v01_upgrade.db")
 	seedV01SQLiteDatabase(t, dbPath, "t_v01_sq")
 	sq, err := sqlite.Open(ctx, dbPath)
@@ -412,7 +433,32 @@ func TestUpgradeFromV01Database(t *testing.T) {
 	defer sq.Close()
 	runV01UpgradeChecks(t, "sqlite-v01-upgrade", sq, "t_v01_sq")
 
-	// 2. testpgsim upgraded from v0.1 state.
+	// Lazy-init fallback: simulate a second v0.1 tenant missing its tenant_outbox_heads row
+	// (no Migrate() re-run and no CreateAccount() call) and verify PostTransfer succeeds cleanly.
+	dbLazyPath := filepath.Join(t.TempDir(), "v01_lazy.db")
+	seedV01SQLiteDatabase(t, dbLazyPath, "t_v01_sq_lazy")
+	sqLazy, err := sqlite.Open(ctx, dbLazyPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open lazy DB: %v", err)
+	}
+	defer sqLazy.Close()
+	if _, err := sqLazy.DB().ExecContext(ctx, `DELETE FROM tenant_outbox_heads WHERE tenant_id = 't_v01_sq_lazy'`); err != nil {
+		t.Fatalf("delete sqlite outbox head for lazy test: %v", err)
+	}
+	if _, err := sqLazy.PostTransfer(ctx, ledger.PostCommand{
+		TenantID: "t_v01_sq_lazy", IdempotencyKey: "lazy-xfer-1", Currency: "USD",
+		Legs: []ledger.Leg{
+			{AccountID: "acct_alice_usd", Direction: ledger.Debit, AmountMinor: 10},
+			{AccountID: "acct_bob_usd", Direction: ledger.Credit, AmountMinor: 10},
+		},
+	}); err != nil {
+		t.Fatalf("SQLite lazy outbox init PostTransfer failed: %v", err)
+	}
+	if rec, err := sqLazy.VerifyIntegrity(ctx, "t_v01_sq_lazy"); err != nil || !rec.Verified || rec.OutboxEventsChecked != 1 {
+		t.Fatalf("SQLite lazy outbox VerifyIntegrity failed: %+v err=%v", rec, err)
+	}
+
+	// 2. testpgsim upgraded from v0.1 state (Migrate backfill + lazy-init fallback).
 	sim := testpgsim.NewPool(testpgsim.Options{EnforceByteLockOrder: true})
 	defer sim.Close()
 	seedV01PostgresRows(t, sim, "t_v01_sim")
@@ -422,7 +468,27 @@ func TestUpgradeFromV01Database(t *testing.T) {
 	}
 	runV01UpgradeChecks(t, "testpgsim-v01-upgrade", pgSim, "t_v01_sim")
 
-	// 3. Live PostgreSQL when DATABASE_URL is configured.
+	seedV01PostgresRows(t, sim, "t_v01_sim_lazy")
+	if err := pgSim.Migrate(ctx); err != nil {
+		t.Fatalf("pgSim.Migrate for lazy tenant: %v", err)
+	}
+	if _, err := sim.Exec(ctx, `DELETE FROM tenant_outbox_heads WHERE tenant_id = $1`, "t_v01_sim_lazy"); err != nil {
+		t.Fatalf("delete sim outbox head: %v", err)
+	}
+	if _, err := pgSim.PostTransfer(ctx, ledger.PostCommand{
+		TenantID: "t_v01_sim_lazy", IdempotencyKey: "sim-lazy-1", Currency: "USD",
+		Legs: []ledger.Leg{
+			{AccountID: "acct_alice_usd", Direction: ledger.Debit, AmountMinor: 10},
+			{AccountID: "acct_bob_usd", Direction: ledger.Credit, AmountMinor: 10},
+		},
+	}); err != nil {
+		t.Fatalf("testpgsim lazy outbox init PostTransfer failed: %v", err)
+	}
+	if rec, err := pgSim.VerifyIntegrity(ctx, "t_v01_sim_lazy"); err != nil || !rec.Verified || rec.OutboxEventsChecked != 1 {
+		t.Fatalf("testpgsim lazy outbox VerifyIntegrity failed: %+v err=%v", rec, err)
+	}
+
+	// 3. Live PostgreSQL when DATABASE_URL is configured (Migrate backfill + lazy-init fallback).
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		live, err := postgres.Open(ctx, dsn)
 		if err != nil {
@@ -435,5 +501,27 @@ func TestUpgradeFromV01Database(t *testing.T) {
 			t.Fatalf("live.Migrate after v0.1 seed: %v", err)
 		}
 		runV01UpgradeChecks(t, "live-postgres-v01-upgrade", live, tenant)
+
+		lazyTenant := fmt.Sprintf("t_v01_live_lazy_%d", time.Now().UnixNano())
+		seedV01PostgresRows(t, live.Pool(), lazyTenant)
+		if err := live.Migrate(ctx); err != nil {
+			t.Fatalf("live.Migrate for lazy tenant: %v", err)
+		}
+		if _, err := live.Pool().Exec(ctx, `DELETE FROM tenant_outbox_heads WHERE tenant_id = $1`, lazyTenant); err != nil {
+			t.Fatalf("delete live outbox head for lazy test: %v", err)
+		}
+		// Exercises Level-4 lazy INSERT ... ON CONFLICT DO NOTHING without CreateAccount()!
+		if _, err := live.PostTransfer(ctx, ledger.PostCommand{
+			TenantID: lazyTenant, IdempotencyKey: "live-lazy-1", Currency: "USD",
+			Legs: []ledger.Leg{
+				{AccountID: "acct_alice_usd", Direction: ledger.Debit, AmountMinor: 10},
+				{AccountID: "acct_bob_usd", Direction: ledger.Credit, AmountMinor: 10},
+			},
+		}); err != nil {
+			t.Fatalf("live PG lazy outbox init PostTransfer failed: %v", err)
+		}
+		if rec, err := live.VerifyIntegrity(ctx, lazyTenant); err != nil || !rec.Verified || rec.OutboxEventsChecked != 1 {
+			t.Fatalf("live PG lazy outbox VerifyIntegrity failed: %+v err=%v", rec, err)
+		}
 	}
 }

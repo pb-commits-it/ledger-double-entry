@@ -157,6 +157,50 @@ CREATE TABLE IF NOT EXISTS scheduled_entries (
 CREATE INDEX IF NOT EXISTS idx_scheduled_entries_due
     ON scheduled_entries(status, effective_ns, tenant_id, schedule_id);
 
+CREATE TABLE IF NOT EXISTS tenant_outbox_heads (
+    tenant_id       TEXT PRIMARY KEY,
+    last_event_seq  INTEGER NOT NULL CHECK (last_event_seq >= 0),
+    last_event_hash BLOB NOT NULL CHECK (length(last_event_hash) = 32)
+);
+
+CREATE TABLE IF NOT EXISTS outbox_events (
+    tenant_id       TEXT NOT NULL,
+    event_seq       INTEGER NOT NULL CHECK (event_seq >= 1),
+    event_id        TEXT NOT NULL,
+    event_type      TEXT NOT NULL,
+    resource_id     TEXT NOT NULL,
+    journal_seq     INTEGER NOT NULL DEFAULT 0 CHECK (journal_seq >= 0),
+    payload_json    TEXT NOT NULL,
+    prev_event_hash BLOB NOT NULL CHECK (length(prev_event_hash) = 32),
+    event_hash      BLOB NOT NULL CHECK (length(event_hash) = 32),
+    committed_ns    INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, event_seq),
+    UNIQUE (tenant_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_events_type
+    ON outbox_events(tenant_id, event_type, event_seq);
+
+CREATE TABLE IF NOT EXISTS outbox_consumers (
+    tenant_id      TEXT NOT NULL,
+    consumer_id    TEXT NOT NULL,
+    last_acked_seq INTEGER NOT NULL CHECK (last_acked_seq >= 0),
+    updated_ns     INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, consumer_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_outbox_events_no_update
+BEFORE UPDATE ON outbox_events
+BEGIN
+    SELECT RAISE(ABORT, 'ledger: outbox_events is append-only; UPDATE prohibited');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_outbox_events_no_delete
+BEFORE DELETE ON outbox_events
+BEGIN
+    SELECT RAISE(ABORT, 'ledger: outbox_events is append-only; DELETE prohibited');
+END;
+
 CREATE TRIGGER IF NOT EXISTS trg_effective_dates_no_update
 BEFORE UPDATE ON journal_entry_effective_dates
 BEGIN

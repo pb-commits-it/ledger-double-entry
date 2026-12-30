@@ -113,6 +113,12 @@ func (s *Store) ScheduleEntry(ctx context.Context, cmd ledger.ScheduledEntryComm
 		); err != nil {
 			return err
 		}
+		if err := appendOutboxEventPG(
+			ctx, tx, validCmd.TenantID, ledger.EventScheduledCreated, validCmd.ScheduleID,
+			0, nowNs, res,
+		); err != nil {
+			return err
+		}
 		result = res
 		return nil
 	})
@@ -304,6 +310,16 @@ func (s *Store) MaterializeScheduledEntries(ctx context.Context, tenantID string
 			); err != nil {
 				return err
 			}
+			if err := appendOutboxEventPG(
+				ctx, tx, c.tenantID, ledger.EventScheduledMaterialized, c.scheduleID,
+				entry.Seq, entry.CommittedAt.UnixNano(), map[string]any{
+					"schedule_id":      c.scheduleID,
+					"posted_entry_id":  entry.EntryID,
+					"posted_entry_seq": entry.Seq,
+				},
+			); err != nil {
+				return err
+			}
 			outcome = "posted"
 			return nil
 		})
@@ -329,6 +345,15 @@ func markScheduleFailedPG(ctx context.Context, tx pgx.Tx, tenantID, scheduleID, 
 	if _, err := tx.Exec(ctx,
 		`UPDATE scheduled_entries SET status = $1, failure_reason = $2, updated_ns = $3 WHERE tenant_id = $4 AND schedule_id = $5`,
 		ledger.ScheduleStatusFailed, reason, nowNs, tenantID, scheduleID,
+	); err != nil {
+		return err
+	}
+	if err := appendOutboxEventPG(
+		ctx, tx, tenantID, ledger.EventScheduledFailed, scheduleID,
+		0, nowNs, map[string]any{
+			"schedule_id":    scheduleID,
+			"failure_reason": reason,
+		},
 	); err != nil {
 		return err
 	}
@@ -412,6 +437,12 @@ func (s *Store) CancelScheduledEntry(ctx context.Context, tenantID, scheduleID, 
 			`INSERT INTO idempotency_keys (tenant_id, idem_key, op_type, request_hash, response_json, created_ns)
 			 VALUES ($1, $2, $3, $4, $5, $6)`,
 			tID, iKey, "cancel_schedule", reqHash[:], string(respBytes), nowNs,
+		); err != nil {
+			return err
+		}
+		if err := appendOutboxEventPG(
+			ctx, tx, tID, ledger.EventScheduledCanceled, sID,
+			0, nowNs, res,
 		); err != nil {
 			return err
 		}

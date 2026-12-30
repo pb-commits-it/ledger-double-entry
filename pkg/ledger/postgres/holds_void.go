@@ -79,6 +79,15 @@ func releaseHoldTxPG(
 	); err != nil {
 		return ledger.JournalEntry{}, false, err
 	}
+	evType := ledger.EventHoldVoided
+	if entryType == ledger.EntryHoldExpired {
+		evType = ledger.EventHoldExpired
+	}
+	if err := appendOutboxEventPG(
+		ctx, tx, tenantID, evType, hr.holdID, entry.Seq, entry.CommittedAt.UnixNano(), entry,
+	); err != nil {
+		return ledger.JournalEntry{}, false, err
+	}
 	return entry, true, nil
 }
 

@@ -82,47 +82,54 @@ type auditedFXEntry struct {
 // ChainAuditor performs O(accounts)-memory streaming verification of a tenant's hash chain,
 // double-entry leg balance, active-hold pending buckets, and per-currency trial balance.
 type ChainAuditor struct {
-	tenantID         string
-	headSeq          uint64
-	headHash         [32]byte
-	expectedSeq      uint64
-	prevHash         [32]byte
-	entriesChecked   uint64
-	holdsChecked     int
-	accountsChecked  int
-	seenAccounts     map[string]bool
-	calcPostedDeb    map[string]int64
-	calcPostedCred   map[string]int64
-	calcPendDeb      map[string]int64
-	calcPendCred     map[string]int64
-	trialByCurr      map[string]*CurrencyTrialBalance
-	fxEntries        map[uint64]*auditedFXEntry
-	effectiveFromSeq uint64
-	parsedEffDates   map[uint64]int64
-	requiredEffDates map[uint64]bool
-	matchedEffDates  map[uint64]bool
-	merkleAcc        streamingMerkleAcc
-	corruptedSeq     uint64
-	violation        string
+	tenantID            string
+	headSeq             uint64
+	headHash            [32]byte
+	expectedSeq         uint64
+	prevHash            [32]byte
+	entriesChecked      uint64
+	holdsChecked        int
+	accountsChecked     int
+	seenAccounts        map[string]bool
+	calcPostedDeb       map[string]int64
+	calcPostedCred      map[string]int64
+	calcPendDeb         map[string]int64
+	calcPendCred        map[string]int64
+	trialByCurr         map[string]*CurrencyTrialBalance
+	fxEntries           map[uint64]*auditedFXEntry
+	effectiveFromSeq    uint64
+	parsedEffDates      map[uint64]int64
+	requiredEffDates    map[uint64]bool
+	matchedEffDates     map[uint64]bool
+	merkleAcc           streamingMerkleAcc
+	outboxHeadSeq       uint64
+	outboxHeadHash      [32]byte
+	expectedOutboxSeq   uint64
+	prevOutboxHash      [32]byte
+	outboxEventsChecked uint64
+	minOutboxJournalSeq uint64
+	corruptedSeq        uint64
+	violation           string
 }
 
 func NewChainAuditor(tenantID string, headSeq uint64, headHash [32]byte) *ChainAuditor {
 	return &ChainAuditor{
-		tenantID:         tenantID,
-		headSeq:          headSeq,
-		headHash:         headHash,
-		expectedSeq:      1,
-		seenAccounts:     make(map[string]bool),
-		calcPostedDeb:    make(map[string]int64),
-		calcPostedCred:   make(map[string]int64),
-		calcPendDeb:      make(map[string]int64),
-		calcPendCred:     make(map[string]int64),
-		trialByCurr:      make(map[string]*CurrencyTrialBalance),
-		fxEntries:        make(map[uint64]*auditedFXEntry),
-		effectiveFromSeq: 1,
-		parsedEffDates:   make(map[uint64]int64),
-		requiredEffDates: make(map[uint64]bool),
-		matchedEffDates:  make(map[uint64]bool),
+		tenantID:          tenantID,
+		headSeq:           headSeq,
+		headHash:          headHash,
+		expectedSeq:       1,
+		seenAccounts:      make(map[string]bool),
+		calcPostedDeb:     make(map[string]int64),
+		calcPostedCred:    make(map[string]int64),
+		calcPendDeb:       make(map[string]int64),
+		calcPendCred:      make(map[string]int64),
+		trialByCurr:       make(map[string]*CurrencyTrialBalance),
+		fxEntries:         make(map[uint64]*auditedFXEntry),
+		effectiveFromSeq:  1,
+		parsedEffDates:    make(map[uint64]int64),
+		requiredEffDates:  make(map[uint64]bool),
+		matchedEffDates:   make(map[uint64]bool),
+		expectedOutboxSeq: 1,
 	}
 }
 
@@ -133,6 +140,12 @@ func (a *ChainAuditor) SetEffectiveDateWatermark(fromSeq uint64) {
 		fromSeq = 1
 	}
 	a.effectiveFromSeq = fromSeq
+}
+
+// SetOutboxHead configures the expected outbox head sequence and hash for the tenant.
+func (a *ChainAuditor) SetOutboxHead(headSeq uint64, headHash [32]byte) {
+	a.outboxHeadSeq = headSeq
+	a.outboxHeadHash = headHash
 }
 
 func (a *ChainAuditor) fail(seq uint64, reason string) error {
@@ -154,19 +167,26 @@ func (a *ChainAuditor) Receipt() AuditReceipt {
 		tbs[i] = *a.trialByCurr[c]
 	}
 	merkleRoot := a.merkleAcc.Root()
+	var outboxHeadHex string
+	if a.outboxHeadSeq > 0 || a.outboxEventsChecked > 0 {
+		outboxHeadHex = hex.EncodeToString(a.outboxHeadHash[:])
+	}
 	return AuditReceipt{
-		TenantID:           a.tenantID,
-		Verified:           a.violation == "",
-		EntriesChecked:     a.entriesChecked,
-		AccountsChecked:    a.accountsChecked,
-		ActiveHoldsChecked: a.holdsChecked,
-		HeadSeq:            a.headSeq,
-		HeadHash:           hex.EncodeToString(a.headHash[:]),
-		MerkleRoot:         hex.EncodeToString(merkleRoot[:]),
-		CorruptedSeq:       a.corruptedSeq,
-		ViolationReason:    a.violation,
-		TrialBalances:      tbs,
-		CheckedAt:          time.Now().UTC(),
+		TenantID:            a.tenantID,
+		Verified:            a.violation == "",
+		EntriesChecked:      a.entriesChecked,
+		AccountsChecked:     a.accountsChecked,
+		ActiveHoldsChecked:  a.holdsChecked,
+		HeadSeq:             a.headSeq,
+		HeadHash:            hex.EncodeToString(a.headHash[:]),
+		MerkleRoot:          hex.EncodeToString(merkleRoot[:]),
+		OutboxEventsChecked: a.outboxEventsChecked,
+		OutboxHeadSeq:       a.outboxHeadSeq,
+		OutboxHeadHash:      outboxHeadHex,
+		CorruptedSeq:        a.corruptedSeq,
+		ViolationReason:     a.violation,
+		TrialBalances:       tbs,
+		CheckedAt:           time.Now().UTC(),
 	}
 }
 

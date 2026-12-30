@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"bytes"
 	"fmt"
 	"math/big"
 	"slices"
@@ -201,6 +202,54 @@ func (a *ChainAuditor) FeedEffectiveDate(entrySeq uint64, effectiveNs int64) err
 		return a.fail(entrySeq, fmt.Sprintf("effective date mismatch at seq %d: row=%d metadata=%d", entrySeq, effectiveNs, wantNs))
 	}
 	a.matchedEffDates[entrySeq] = true
+	return nil
+}
+
+func (a *ChainAuditor) FeedOutboxEvent(ev OutboxEventRow) error {
+	if ev.EventSeq != a.expectedOutboxSeq {
+		return a.fail(a.expectedOutboxSeq, fmt.Sprintf("outbox sequence gap or non-monotonic event: expected %d got %d", a.expectedOutboxSeq, ev.EventSeq))
+	}
+	if !IsValidOutboxEventType(ev.EventType) {
+		return a.fail(ev.EventSeq, fmt.Sprintf("outbox event %d has unknown event_type %q", ev.EventSeq, ev.EventType))
+	}
+	if len(ev.PrevEventHash) != 32 || !bytes.Equal(ev.PrevEventHash, a.prevOutboxHash[:]) {
+		return a.fail(ev.EventSeq, fmt.Sprintf("outbox prev_event_hash mismatch at event_seq %d", ev.EventSeq))
+	}
+	expected := ComputeOutboxEventHash(
+		ev.EventSeq, a.prevOutboxHash, ev.EventID, a.tenantID, ev.EventType, ev.ResourceID,
+		ev.JournalSeq, ev.CommittedNs, ev.PayloadJSON,
+	)
+	if len(ev.EventHash) != 32 || !bytes.Equal(ev.EventHash, expected[:]) {
+		return a.fail(ev.EventSeq, fmt.Sprintf("outbox event_hash mismatch at event_seq %d", ev.EventSeq))
+	}
+	if ev.JournalSeq > 0 {
+		if ev.JournalSeq > a.headSeq {
+			return a.fail(ev.JournalSeq, fmt.Sprintf("outbox event %d references missing journal_seq %d (head_seq=%d)", ev.EventSeq, ev.JournalSeq, a.headSeq))
+		}
+		if a.minOutboxJournalSeq == 0 || ev.JournalSeq < a.minOutboxJournalSeq {
+			a.minOutboxJournalSeq = ev.JournalSeq
+		}
+	}
+	a.prevOutboxHash = expected
+	a.outboxEventsChecked++
+	a.expectedOutboxSeq++
+	return nil
+}
+
+func (a *ChainAuditor) FinishOutboxStream() error {
+	if a.outboxEventsChecked != a.outboxHeadSeq {
+		missing := a.outboxEventsChecked + 1
+		if a.outboxEventsChecked > a.outboxHeadSeq {
+			missing = a.outboxEventsChecked
+		}
+		return a.fail(missing, fmt.Sprintf("outbox length mismatch: scanned %d events, head expects %d", a.outboxEventsChecked, a.outboxHeadSeq))
+	}
+	if a.prevOutboxHash != a.outboxHeadHash {
+		return a.fail(a.outboxHeadSeq, "tenant_outbox_heads.last_event_hash does not match final outbox event_hash")
+	}
+	if a.minOutboxJournalSeq > 0 && a.effectiveFromSeq > a.minOutboxJournalSeq {
+		return a.fail(a.minOutboxJournalSeq, fmt.Sprintf("effective-date watermark %d exceeds earliest hash-chained outbox journal_seq %d", a.effectiveFromSeq, a.minOutboxJournalSeq))
+	}
 	return nil
 }
 

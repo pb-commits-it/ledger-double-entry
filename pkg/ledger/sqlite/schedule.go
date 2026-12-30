@@ -115,6 +115,12 @@ func (s *Store) ScheduleEntry(ctx context.Context, cmd ledger.ScheduledEntryComm
 		); err != nil {
 			return err
 		}
+		if err := appendOutboxEventSQLite(
+			ctx, conn, validCmd.TenantID, ledger.EventScheduledCreated, validCmd.ScheduleID,
+			0, nowNs, res,
+		); err != nil {
+			return err
+		}
 		result = res
 		return nil
 	})
@@ -292,6 +298,16 @@ func (s *Store) MaterializeScheduledEntries(ctx context.Context, tenantID string
 			); err != nil {
 				return err
 			}
+			if err := appendOutboxEventSQLite(
+				ctx, conn, c.tenantID, ledger.EventScheduledMaterialized, c.scheduleID,
+				entry.Seq, entry.CommittedAt.UnixNano(), map[string]any{
+					"schedule_id":      c.scheduleID,
+					"posted_entry_id":  entry.EntryID,
+					"posted_entry_seq": entry.Seq,
+				},
+			); err != nil {
+				return err
+			}
 			outcome = "posted"
 			return nil
 		})
@@ -314,6 +330,15 @@ func markScheduleFailedSQLite(ctx context.Context, conn *sql.Conn, tenantID, sch
 	if _, err := conn.ExecContext(ctx,
 		`UPDATE scheduled_entries SET status = ?, failure_reason = ?, updated_ns = ? WHERE tenant_id = ? AND schedule_id = ?`,
 		ledger.ScheduleStatusFailed, reason, nowNs, tenantID, scheduleID,
+	); err != nil {
+		return err
+	}
+	if err := appendOutboxEventSQLite(
+		ctx, conn, tenantID, ledger.EventScheduledFailed, scheduleID,
+		0, nowNs, map[string]any{
+			"schedule_id":    scheduleID,
+			"failure_reason": reason,
+		},
 	); err != nil {
 		return err
 	}
@@ -394,6 +419,12 @@ func (s *Store) CancelScheduledEntry(ctx context.Context, tenantID, scheduleID, 
 			`INSERT INTO idempotency_keys (tenant_id, idem_key, op_type, request_hash, response_json, created_ns)
 			 VALUES (?, ?, 'cancel_schedule', ?, ?, ?)`,
 			tID, iKey, reqHash[:], string(respBytes), nowNs,
+		); err != nil {
+			return err
+		}
+		if err := appendOutboxEventSQLite(
+			ctx, conn, tID, ledger.EventScheduledCanceled, sID,
+			0, nowNs, res,
 		); err != nil {
 			return err
 		}

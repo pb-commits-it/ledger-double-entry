@@ -247,6 +247,12 @@ func (s *Store) ConvertFX(ctx context.Context, cmd ledger.FXConvertCommand) (led
 		); err != nil {
 			return err
 		}
+		if err := appendOutboxEventSQLite(
+			ctx, conn, validCmd.TenantID, ledger.EventFXConverted, conversionID,
+			srcEntry.Seq, committedNs, conv,
+		); err != nil {
+			return err
+		}
 		result = conv
 		return nil
 	})

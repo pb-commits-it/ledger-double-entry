@@ -218,6 +218,61 @@ func (s *Store) VerifyIntegrity(ctx context.Context, tenantID string) (ledger.Au
 		return ledger.AuditReceipt{}, err
 	}
 
+	var obHeadSeqI64 int64
+	var obHeadHashBytes []byte
+	obErr := roTx.QueryRow(ctx,
+		`SELECT last_event_seq, last_event_hash FROM tenant_outbox_heads WHERE tenant_id = $1`, tID,
+	).Scan(&obHeadSeqI64, &obHeadHashBytes)
+	if obErr != nil && !errors.Is(obErr, pgx.ErrNoRows) {
+		return ledger.AuditReceipt{}, obErr
+	}
+	var obHeadHash [32]byte
+	if obErr == nil {
+		copy(obHeadHash[:], obHeadHashBytes)
+	}
+	auditor.SetOutboxHead(uint64(obHeadSeqI64), obHeadHash)
+
+	obRows, err := roTx.Query(ctx,
+		`SELECT event_seq, event_id, event_type, resource_id, journal_seq,
+		        payload_json, prev_event_hash, event_hash, committed_ns
+		 FROM outbox_events
+		 WHERE tenant_id = $1
+		 ORDER BY event_seq ASC`, tID,
+	)
+	if err != nil {
+		return ledger.AuditReceipt{}, err
+	}
+	var obFeedErr error
+	for obRows.Next() {
+		var ev ledger.OutboxEventRow
+		var evSeqI64, jSeqI64 int64
+		var payloadStr string
+		if sErr := obRows.Scan(
+			&evSeqI64, &ev.EventID, &ev.EventType, &ev.ResourceID, &jSeqI64,
+			&payloadStr, &ev.PrevEventHash, &ev.EventHash, &ev.CommittedNs,
+		); sErr != nil {
+			obRows.Close()
+			return ledger.AuditReceipt{}, sErr
+		}
+		ev.EventSeq = uint64(evSeqI64)
+		ev.JournalSeq = uint64(jSeqI64)
+		ev.PayloadJSON = []byte(payloadStr)
+		if fErr := auditor.FeedOutboxEvent(ev); fErr != nil {
+			obFeedErr = fErr
+			break
+		}
+	}
+	obRows.Close()
+	if obFeedErr != nil {
+		return auditor.Receipt(), ledger.ErrIntegrityViolation
+	}
+	if err := obRows.Err(); err != nil {
+		return ledger.AuditReceipt{}, err
+	}
+	if err := auditor.FinishOutboxStream(); err != nil {
+		return auditor.Receipt(), ledger.ErrIntegrityViolation
+	}
+
 	hRows, err := roTx.Query(ctx,
 		`SELECT debit_account_id, credit_account_id, amount_minor FROM holds WHERE tenant_id = $1 AND status = $2`,
 		tID, ledger.HoldStatusActive,
