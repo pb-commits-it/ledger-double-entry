@@ -17,27 +17,53 @@ type Config struct {
 	Workers       int
 	SigkillCycles int
 	Wallets       int
+	CodeGitSHA    string
+}
+
+type Provenance struct {
+	CodeGitSHA    string `json:"code_git_sha"`
+	GitDirty      bool   `json:"git_dirty"`
+	GoVersion     string `json:"go_version"`
+	GOOS          string `json:"goos"`
+	GOARCH        string `json:"goarch"`
+	CGOEnabled    bool   `json:"cgo_enabled"`
+	CPUCount      int    `json:"cpu_count"`
+	DriverModule  string `json:"driver_module"`
+	EngineVersion string `json:"engine_version"`
+	RecordedAtUTC string `json:"recorded_at_utc"`
 }
 
 type WindowSample struct {
-	Window          int   `json:"window"`
-	CompletedOps    int64 `json:"completed_ops"`
-	DurationMs      int64 `json:"duration_ms"`
-	OpsPerSec       int64 `json:"ops_per_sec"`
-	P50LatencyUs    int64 `json:"p50_latency_us"`
-	P95LatencyUs    int64 `json:"p95_latency_us"`
-	SigkillsInWin   int   `json:"sigkills_in_window"`
-	ReplaysInWindow int64 `json:"replays_in_window"`
+	Window             int   `json:"window"`
+	OpCount            int   `json:"op_count"`
+	CompletedOps       int64 `json:"completed_ops"`
+	DurationMs         int64 `json:"duration_ms"`
+	OpsPerSec          int64 `json:"ops_per_sec"`
+	MinLatencyUs       int64 `json:"min_latency_us"`
+	P25LatencyUs       int64 `json:"p25_latency_us"`
+	P50LatencyUs       int64 `json:"p50_latency_us"`
+	P75LatencyUs       int64 `json:"p75_latency_us"`
+	P95LatencyUs       int64 `json:"p95_latency_us"`
+	P99LatencyUs       int64 `json:"p99_latency_us"`
+	MaxLatencyUs       int64 `json:"max_latency_us"`
+	MeanLatencyUs      int64 `json:"mean_latency_us"`
+	CountLEHeadlineP50 int   `json:"count_le_headline_p50"`
+	CountLTHeadlineP50 int   `json:"count_lt_headline_p50"`
+	SigkillsInWin      int   `json:"sigkills_in_window"`
+	ReplaysInWindow    int64 `json:"replays_in_window"`
 }
 
 type Report struct {
 	Driver                 string         `json:"driver"`
 	TenantID               string         `json:"tenant_id"`
+	Provenance             Provenance     `json:"provenance"`
 	TotalOperations        int            `json:"total_operations"`
 	Workers                int            `json:"workers"`
 	Wallets                int            `json:"wallets"`
 	ElapsedMs              int64          `json:"elapsed_ms"`
 	ThroughputOpsPerSec    int64          `json:"throughput_ops_per_sec"`
+	MeanLatencyUs          int64          `json:"mean_latency_us"`
+	WindowP50MedianUs      int64          `json:"window_p50_median_us"`
 	P50LatencyUs           int64          `json:"p50_latency_us"`
 	P95LatencyUs           int64          `json:"p95_latency_us"`
 	P99LatencyUs           int64          `json:"p99_latency_us"`
@@ -76,6 +102,26 @@ func percentileInt64(sorted []int64, num, den int) int64 {
 		return sorted[len(sorted)-1]
 	}
 	return sorted[idx-1]
+}
+
+func meanInt64(vals []int64) int64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	n := int64(len(vals))
+	var q, r int64
+	for _, v := range vals {
+		q += v / n
+		r += v % n
+		if r >= n {
+			q++
+			r -= n
+		}
+	}
+	if r*2 >= n {
+		q++
+	}
+	return q
 }
 
 func Run(ctx context.Context, cfg Config) (Report, error) {

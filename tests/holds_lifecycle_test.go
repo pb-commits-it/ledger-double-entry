@@ -145,7 +145,7 @@ func TestVoidHoldAndDeterministicExpirySweep(t *testing.T) {
 		t.Fatalf("PlaceHold h1: %v", err)
 	}
 
-	// B4 regression check: passing a far-future asOf (2099) must NOT prematurely sweep unexpired h1!
+	// Wall-clock clamp regression check: passing a far-future asOf must not prematurely sweep unexpired h1.
 	premature, err := eng.SweepExpiredHolds(ctx, t0.Add(48*time.Hour), 50)
 	if err != nil || premature != 0 {
 		t.Fatalf("expected 0 premature sweeps for future asOf, got swept=%d err=%v", premature, err)

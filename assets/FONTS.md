@@ -9,7 +9,7 @@ The vector figures `assets/ledger-double-entry-plate.svg` and `assets/ledger-dou
 2. **Inter Tight** (`400`, `500`, `600` normal)
    - `Copyright 2022 The Inter Project Authors (https://github.com/rsms/inter-tight)`
 3. **IBM Plex Mono** (`400`, `500` normal)
-   - `Copyright 2017 IBM Corp. All rights reserved.`
+   - `Copyright © 2017 IBM Corp. with Reserved Font Name "Plex".`
 
 ---
 

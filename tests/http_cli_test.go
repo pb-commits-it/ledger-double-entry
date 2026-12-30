@@ -79,7 +79,12 @@ func TestHTTPAndCLISuite(t *testing.T) {
 		}
 	}
 
-	// B2 CSRF & DNS-rebinding security tests:
+	// Verify POST /v1/accounts enforces (tenant_id, account_id) uniqueness (409) without Idempotency-Key.
+	if code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/accounts", "", `{"tenant_id":"t_http","account_id":"acct_alice","name":"Alice","currency":"USD","normal_side":"credit_normal","enforce_non_negative":true}`); code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate POST /v1/accounts without Idempotency-Key, got %d %s", code, out)
+	}
+
+	// Loopback CSRF & DNS-rebinding guard tests:
 	// (a) text/plain simple request -> 415 Unsupported Media Type.
 	csrfReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/transfers", strings.NewReader(`{"tenant_id":"t_http","idempotency_key":"csrf-1","currency":"USD","legs":[]}`))
 	csrfReq.Header.Set("Content-Type", "text/plain")
@@ -105,9 +110,12 @@ func TestHTTPAndCLISuite(t *testing.T) {
 	} else {
 		_ = resp.Body.Close()
 	}
-	// (d) Body-only idempotency_key without Idempotency-Key HTTP header -> 400 Bad Request.
-	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "", `{"tenant_id":"t_http","idempotency_key":"body-only","currency":"USD","legs":[{"account_id":"acct_treasury","direction":"debit","amount_minor":100},{"account_id":"acct_alice","direction":"credit","amount_minor":100}]}`); code != http.StatusBadRequest {
-		t.Fatalf("expected 400 when Idempotency-Key header is missing, got %d", code)
+	// (d) Missing Idempotency-Key HTTP header -> 400 Bad Request (missing_idempotency_key) across all 4 required endpoints.
+	if code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "", `{"tenant_id":"t_http","idempotency_key":"body-only","currency":"USD","legs":[{"account_id":"acct_treasury","direction":"debit","amount_minor":100},{"account_id":"acct_alice","direction":"credit","amount_minor":100}]}`); code != http.StatusBadRequest || !strings.Contains(string(out), `"missing_idempotency_key"`) {
+		t.Fatalf("expected 400 missing_idempotency_key on POST /v1/transfers without header, got %d %s", code, out)
+	}
+	if code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds", "", `{"tenant_id":"t_http","hold_id":"h_no_idem","debit_account_id":"acct_alice","credit_account_id":"acct_bob","currency":"USD","amount_minor":100,"expires_at":"`+time.Now().UTC().Add(10*time.Minute).Format(time.RFC3339Nano)+`"}`); code != http.StatusBadRequest || !strings.Contains(string(out), `"missing_idempotency_key"`) {
+		t.Fatalf("expected 400 missing_idempotency_key on POST /v1/holds without header, got %d %s", code, out)
 	}
 
 	// Reject floating-point minor units (12.5 and 1e2) and > 1 MiB bodies.
@@ -139,15 +147,22 @@ func TestHTTPAndCLISuite(t *testing.T) {
 		t.Fatalf("expected 422 on overdraft, got %d", code)
 	}
 
-	// Hold $60 expiring in 20m: B4 check that future as_of is rejected (400) and normal sweep leaves unexpired hold intact.
+	// Hold $60 expiring in 20m: verify client-supplied as_of is rejected (400) and wall-clock sweep leaves unexpired hold intact.
 	exp := time.Now().UTC().Add(20 * time.Minute).Format(time.RFC3339Nano)
 	holdBody := `{"tenant_id":"t_http","hold_id":"h_http_1","debit_account_id":"acct_alice","credit_account_id":"acct_bob","currency":"USD","amount_minor":6000,"expires_at":"` + exp + `"}`
 	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds", "idem-h1", holdBody); code != http.StatusCreated {
 		t.Fatalf("expected 201 on hold, got %d", code)
 	}
+	if code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds/h_http_1/capture", "", `{"tenant_id":"t_http","amount_minor":4000}`); code != http.StatusBadRequest || !strings.Contains(string(out), `"missing_idempotency_key"`) {
+		t.Fatalf("expected 400 missing_idempotency_key on POST /v1/holds/{id}/capture without header, got %d %s", code, out)
+	}
+	if code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds/h_http_1/void", "", `{"tenant_id":"t_http"}`); code != http.StatusBadRequest || !strings.Contains(string(out), `"missing_idempotency_key"`) {
+		t.Fatalf("expected 400 missing_idempotency_key on POST /v1/holds/{id}/void without header, got %d %s", code, out)
+	}
 	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds/sweep", "", `{"tenant_id":"t_http","as_of":"2099-01-01T00:00:00Z"}`); code != http.StatusBadRequest {
 		t.Fatalf("expected 400 rejecting client as_of on HTTP sweep, got %d", code)
 	}
+	// POST /v1/holds/sweep succeeds (200 OK) without Idempotency-Key (uses internal deterministic sweep keys).
 	if code, sBytes := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/holds/sweep", "", `{"tenant_id":"t_http"}`); code != http.StatusOK || !strings.Contains(string(sBytes), `"swept":0`) {
 		t.Fatalf("expected 0 swept for unexpired hold, got %d %s", code, sBytes)
 	}

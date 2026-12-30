@@ -19,6 +19,7 @@ func runChaosCommand(args []string) int {
 	workers := fs.Int("workers", 32, "Concurrent HTTP worker goroutines")
 	sigkills := fs.Int("sigkill-cycles", 15, "Number of real SIGKILL daemon crash/recovery cycles")
 	wallets := fs.Int("wallets", 64, "Number of guarded customer wallet accounts")
+	codeGitSHA := fs.String("code-git-sha", "", "Optional git commit SHA override for benchmark provenance")
 	jsonOut := fs.String("json-out", "", "Optional path to write full JSON benchmark artifact")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -36,20 +37,33 @@ func runChaosCommand(args []string) int {
 		Workers:       *workers,
 		SigkillCycles: *sigkills,
 		Wallets:       *wallets,
+		CodeGitSHA:    *codeGitSHA,
 	})
 	pretty, mErr := json.MarshalIndent(rep, "", "  ")
 	if mErr == nil {
 		fmt.Fprintln(os.Stdout, string(pretty))
-		if *jsonOut != "" {
-			if wErr := os.WriteFile(*jsonOut, append(pretty, '\n'), 0o644); wErr != nil {
-				fmt.Fprintf(os.Stderr, "chaos-bench write json-out: %v\n", wErr)
-				return 1
-			}
-		}
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "chaos-bench failed: %v\n", err)
 		return 1
+	}
+	if rErr := chaos.ValidateReportReconciliation(rep); rErr != nil {
+		fmt.Fprintf(os.Stderr, "chaos-bench reconciliation failed: %v\n", rErr)
+		return 1
+	}
+	if *jsonOut != "" {
+		if pErr := chaos.ValidateCommittedProvenance(rep); pErr != nil {
+			fmt.Fprintf(os.Stderr, "chaos-bench provenance failed (refusing to write --json-out): %v\n", pErr)
+			return 1
+		}
+		if mErr != nil {
+			fmt.Fprintf(os.Stderr, "chaos-bench marshal json-out: %v\n", mErr)
+			return 1
+		}
+		if wErr := os.WriteFile(*jsonOut, append(pretty, '\n'), 0o644); wErr != nil {
+			fmt.Fprintf(os.Stderr, "chaos-bench write json-out: %v\n", wErr)
+			return 1
+		}
 	}
 	return 0
 }

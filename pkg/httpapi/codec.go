@@ -16,7 +16,7 @@ import (
 
 const MaxBodyBytes int64 = 1 << 20 // 1 MiB hard request body cap
 
-// ValidateListenAddr enforces Law 7 loopback-only default binding unless allowNonLoopback is set.
+// ValidateListenAddr enforces loopback-only default binding unless allowNonLoopback is set.
 func ValidateListenAddr(addr string, allowNonLoopback bool) error {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {

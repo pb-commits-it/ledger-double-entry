@@ -73,7 +73,7 @@ func TestPostgresConformanceAnd40001Retry(t *testing.T) {
 		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
 	}
 
-	// B3 regression check: across 10 warmed rounds of 16 concurrent PlaceHold calls with the SAME
+	// Concurrent idempotency regression check: across 10 warmed rounds of 16 concurrent PlaceHold calls with the SAME
 	// Idempotency-Key and empty HoldID, each round must return 1 created and 15 replays (0 errors).
 	exp := time.Now().UTC().Add(20 * time.Minute)
 	for round := 0; round < 10; round++ {
@@ -165,7 +165,7 @@ func TestPostgresConformanceAnd40001Retry(t *testing.T) {
 		t.Fatalf("expected Alice available 5500 and pendingDebits 0, got %+v, err=%v", aliceFinal, err)
 	}
 
-	// VerifyIntegrity must pass on single-query LEFT JOIN (B1).
+	// VerifyIntegrity must stream entries and postings via a single LEFT JOIN query (avoiding pgx conn busy).
 	rec, err := s.VerifyIntegrity(ctx, tenant)
 	if err != nil || !rec.Verified || rec.HeadSeq != 2 {
 		t.Fatalf("VerifyIntegrity failed: rec=%+v err=%v", rec, err)

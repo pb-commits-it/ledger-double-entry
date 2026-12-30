@@ -12,7 +12,7 @@ import (
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
 )
 
-// Pool abstracts *pgxpool.Pool for PostgreSQL 14-17 connection pooling.
+// Pool abstracts *pgxpool.Pool for PostgreSQL 14+ connection pooling.
 type Pool interface {
 	BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error)
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
@@ -21,7 +21,7 @@ type Pool interface {
 	Close()
 }
 
-// Store implements ledger.Engine backed by PostgreSQL 14-17 via pgx/v5.
+// Store implements ledger.Engine backed by PostgreSQL 14+ via pgx/v5.
 type Store struct {
 	pool       Pool
 	isoLevel   pgx.TxIsoLevel

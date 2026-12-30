@@ -2,16 +2,24 @@ package chaos
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
+	"runtime"
+	"runtime/debug"
 	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
+	_ "modernc.org/sqlite"
 )
 
 // SweepUntilDrained repeatedly invokes sweepBatch(batchLimit) until a batch returns 0 swept holds,
@@ -36,6 +44,86 @@ func SweepUntilDrained(ctx context.Context, batchLimit int, sweepBatch func(limi
 	}
 }
 
+func collectProvenance(ctx context.Context, cfg Config) Provenance {
+	prov := Provenance{
+		CodeGitSHA:    strings.TrimSpace(cfg.CodeGitSHA),
+		GoVersion:     runtime.Version(),
+		GOOS:          runtime.GOOS,
+		GOARCH:        runtime.GOARCH,
+		CGOEnabled:    false,
+		CPUCount:      runtime.NumCPU(),
+		RecordedAtUTC: time.Now().UTC().Format(time.RFC3339),
+	}
+
+	targetMod := "modernc.org/sqlite"
+	if cfg.Driver == "postgres" || cfg.Driver == "pgx" {
+		targetMod = "github.com/jackc/pgx/v5"
+	}
+	var vcsRev string
+	var vcsMod bool
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range bi.Deps {
+			if dep.Path == targetMod {
+				prov.DriverModule = dep.Path + "@" + dep.Version
+				break
+			}
+		}
+		for _, setting := range bi.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				vcsRev = strings.TrimSpace(setting.Value)
+			case "vcs.modified":
+				vcsMod = setting.Value == "true"
+			}
+		}
+	}
+
+	gitResolved := false
+	if modRoot, err := findModuleRoot(); err == nil {
+		if prov.CodeGitSHA == "" {
+			if out, gErr := exec.CommandContext(ctx, "git", "-C", modRoot, "rev-parse", "HEAD").Output(); gErr == nil {
+				prov.CodeGitSHA = strings.TrimSpace(string(out))
+				gitResolved = true
+			}
+		} else {
+			gitResolved = true
+		}
+		if stOut, sErr := exec.CommandContext(ctx, "git", "-C", modRoot, "status", "--porcelain").Output(); sErr == nil {
+			prov.GitDirty = len(strings.TrimSpace(string(stOut))) > 0
+			gitResolved = true
+		}
+	}
+	if !gitResolved {
+		if prov.CodeGitSHA == "" && vcsRev != "" {
+			prov.CodeGitSHA = vcsRev
+		}
+		prov.GitDirty = vcsMod
+	}
+
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	switch cfg.Driver {
+	case "postgres", "pgx":
+		if conn, err := pgx.Connect(qCtx, cfg.DSN); err == nil {
+			var ver string
+			if err := conn.QueryRow(qCtx, "SHOW server_version").Scan(&ver); err == nil {
+				prov.EngineVersion = strings.TrimSpace(ver)
+			}
+			_ = conn.Close(qCtx)
+		}
+	default:
+		if db, err := sql.Open("sqlite", ":memory:"); err == nil {
+			var ver string
+			if err := db.QueryRowContext(qCtx, "SELECT sqlite_version()").Scan(&ver); err == nil {
+				prov.EngineVersion = strings.TrimSpace(ver)
+			}
+			_ = db.Close()
+		}
+	}
+
+	return prov
+}
+
 func executeWindowedChaos(ctx context.Context, cfg Config, cs *chaosState, sup *daemonSupervisor) (Report, error) {
 	numWindows := 20
 	if cfg.Txns < numWindows {
@@ -43,6 +131,7 @@ func executeWindowedChaos(ctx context.Context, cfg Config, cs *chaosState, sup *
 	}
 	latenciesUs := make([]int64, cfg.Txns)
 	windows := make([]WindowSample, 0, numWindows)
+	windowSorted := make([][]int64, 0, numWindows)
 	recoveryMs := make([]int64, 0, cfg.SigkillCycles)
 	totalKills := 0
 
@@ -108,10 +197,22 @@ func executeWindowedChaos(ctx context.Context, cfg Config, cs *chaosState, sup *
 		winDurMs := max(time.Since(winStart).Milliseconds(), 1)
 		winLats := append([]int64(nil), latenciesUs[opBase:opBase+winCount]...)
 		slices.Sort(winLats)
+		windowSorted = append(windowSorted, winLats)
 		windows = append(windows, WindowSample{
-			Window: win + 1, CompletedOps: int64(opBase + winCount), DurationMs: winDurMs,
-			OpsPerSec: int64(winCount) * 1000 / winDurMs, P50LatencyUs: percentileInt64(winLats, 50, 100),
-			P95LatencyUs: percentileInt64(winLats, 95, 100), SigkillsInWin: killsDone,
+			Window:          win + 1,
+			OpCount:         winCount,
+			CompletedOps:    int64(opBase + winCount),
+			DurationMs:      winDurMs,
+			OpsPerSec:       int64(winCount) * 1000 / winDurMs,
+			MinLatencyUs:    winLats[0],
+			P25LatencyUs:    percentileInt64(winLats, 25, 100),
+			P50LatencyUs:    percentileInt64(winLats, 50, 100),
+			P75LatencyUs:    percentileInt64(winLats, 75, 100),
+			P95LatencyUs:    percentileInt64(winLats, 95, 100),
+			P99LatencyUs:    percentileInt64(winLats, 99, 100),
+			MaxLatencyUs:    winLats[len(winLats)-1],
+			MeanLatencyUs:   meanInt64(winLats),
+			SigkillsInWin:   killsDone,
 			ReplaysInWindow: cs.idempotentReplays.Load() - replaysBefore,
 		})
 		opBase += winCount
@@ -133,12 +234,12 @@ func executeWindowedChaos(ctx context.Context, cfg Config, cs *chaosState, sup *
 	if err != nil {
 		return Report{}, err
 	}
-	return verifyPostChaosInvariants(ctx, cfg, cs, elapsedMs, totalKills, latenciesUs, recoveryMs, sweptCount, windows)
+	return verifyPostChaosInvariants(ctx, cfg, cs, elapsedMs, totalKills, latenciesUs, recoveryMs, sweptCount, windows, windowSorted)
 }
 
 func verifyPostChaosInvariants(
-	_ context.Context, cfg Config, cs *chaosState, elapsedMs int64, totalKills int,
-	latenciesUs, recoveryMs []int64, sweptCount int, windows []WindowSample,
+	ctx context.Context, cfg Config, cs *chaosState, elapsedMs int64, totalKills int,
+	latenciesUs, recoveryMs []int64, sweptCount int, windows []WindowSample, windowSorted [][]int64,
 ) (Report, error) {
 	resp, err := cs.client.Get(cs.sup.URL() + "/v1/audit/verify?tenant_id=" + cs.tenant)
 	if err != nil {
@@ -193,28 +294,56 @@ func verifyPostChaosInvariants(
 	slices.Sort(latenciesUs)
 	slices.Sort(recoveryMs)
 
+	headlineP50 := percentileInt64(latenciesUs, 50, 100)
+	winP50s := make([]int64, len(windows))
+	for i := range windows {
+		ws := windowSorted[i]
+		windows[i].CountLTHeadlineP50 = sort.Search(len(ws), func(j int) bool { return ws[j] >= headlineP50 })
+		windows[i].CountLEHeadlineP50 = sort.Search(len(ws), func(j int) bool { return ws[j] > headlineP50 })
+		winP50s[i] = windows[i].P50LatencyUs
+	}
+	slices.Sort(winP50s)
+
 	rep := Report{
-		Driver: cfg.Driver, TenantID: cfg.TenantID, TotalOperations: cfg.Txns,
-		Workers: cfg.Workers, Wallets: cfg.Wallets, ElapsedMs: elapsedMs,
-		ThroughputOpsPerSec: int64(cfg.Txns) * 1000 / elapsedMs,
-		P50LatencyUs:        percentileInt64(latenciesUs, 50, 100),
-		P95LatencyUs:        percentileInt64(latenciesUs, 95, 100),
-		P99LatencyUs:        percentileInt64(latenciesUs, 99, 100),
-		SigkillCycles:       totalKills, RecoveryMedianMs: percentileInt64(recoveryMs, 50, 100),
-		RecoveryMaxMs:   percentileInt64(recoveryMs, 100, 100),
-		TransfersPosted: cs.transfersPosted.Load(), PartialCaptures: cs.partialCaptures.Load(),
-		HoldsVoided: cs.holdsVoided.Load(), ExpiredHoldsSwept: sweptCount,
-		OverdraftRejections: cs.overdraftRejections.Load(), IdempotentReplays: cs.idempotentReplays.Load(),
-		ScheduledReplays: cs.scheduledReplays.Load(), CrashRecoveryReplays: cs.crashRecoveryReplays.Load(),
-		NetworkRetries: cs.networkRetries.Load(), OverdraftsLeaked: overdrafts,
-		DuplicatePostings: duplicates, BrokenHashes: brokenHashes,
-		LeakedPendingMinor: leakedPending, ConservationDriftMinor: drift,
-		HeadSeq: receipt.HeadSeq, HeadHash: receipt.HeadHash,
-		Verified: receipt.Verified && overdrafts == 0 && duplicates == 0 && brokenHashes == 0 && leakedPending == 0 && drift == 0,
-		Windows:  windows,
+		Driver: cfg.Driver, TenantID: cfg.TenantID,
+		Provenance:             collectProvenance(ctx, cfg),
+		TotalOperations:        cfg.Txns,
+		Workers:                cfg.Workers,
+		Wallets:                cfg.Wallets,
+		ElapsedMs:              elapsedMs,
+		ThroughputOpsPerSec:    int64(cfg.Txns) * 1000 / elapsedMs,
+		MeanLatencyUs:          meanInt64(latenciesUs),
+		WindowP50MedianUs:      percentileInt64(winP50s, 50, 100),
+		P50LatencyUs:           headlineP50,
+		P95LatencyUs:           percentileInt64(latenciesUs, 95, 100),
+		P99LatencyUs:           percentileInt64(latenciesUs, 99, 100),
+		SigkillCycles:          totalKills,
+		RecoveryMedianMs:       percentileInt64(recoveryMs, 50, 100),
+		RecoveryMaxMs:          percentileInt64(recoveryMs, 100, 100),
+		TransfersPosted:        cs.transfersPosted.Load(),
+		PartialCaptures:        cs.partialCaptures.Load(),
+		HoldsVoided:            cs.holdsVoided.Load(),
+		ExpiredHoldsSwept:      sweptCount,
+		OverdraftRejections:    cs.overdraftRejections.Load(),
+		IdempotentReplays:      cs.idempotentReplays.Load(),
+		ScheduledReplays:       cs.scheduledReplays.Load(),
+		CrashRecoveryReplays:   cs.crashRecoveryReplays.Load(),
+		NetworkRetries:         cs.networkRetries.Load(),
+		OverdraftsLeaked:       overdrafts,
+		DuplicatePostings:      duplicates,
+		BrokenHashes:           brokenHashes,
+		LeakedPendingMinor:     leakedPending,
+		ConservationDriftMinor: drift,
+		HeadSeq:                receipt.HeadSeq,
+		HeadHash:               receipt.HeadHash,
+		Verified:               receipt.Verified && overdrafts == 0 && duplicates == 0 && brokenHashes == 0 && leakedPending == 0 && drift == 0,
+		Windows:                windows,
 	}
 	if !rep.Verified {
 		return rep, fmt.Errorf("chaos invariants failed: %+v", rep)
+	}
+	if err := ValidateReportReconciliation(rep); err != nil {
+		return rep, fmt.Errorf("chaos report reconciliation failed: %w", err)
 	}
 	return rep, nil
 }

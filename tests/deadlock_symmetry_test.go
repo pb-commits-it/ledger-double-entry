@@ -116,8 +116,8 @@ func TestDeadlockSymmetrySQLiteAndPostgres(t *testing.T) {
 	defer sqStore.Close()
 	runSymmetricOpposingTransfers(t, "sqlite", sqStore, 10_000)
 
-	// 2. Live PostgreSQL 14-17 when DATABASE_URL is set (CI), PLUS deterministic
-	// lock-order + 40001 serialization-abort simulator locally & in CI.
+	// 2. Live PostgreSQL 14+ when DATABASE_URL is set, PLUS deterministic
+	// lock-order + 40001 serialization-abort simulator offline.
 	simPool := testpgsim.NewPool(testpgsim.Options{
 		EnforceByteLockOrder: true,
 		Inject40001EveryN:    17,

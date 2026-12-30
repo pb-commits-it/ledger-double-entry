@@ -176,7 +176,7 @@ func TestTamperDetectionPinpointsExactSeqPostgres(t *testing.T) {
 		t.Fatalf("expected sim CorruptedSeq=3, got %+v err=%v", badRec, err)
 	}
 
-	// 2. Live PostgreSQL verification when DATABASE_URL is configured (B1 + N1 + N3).
+	// 2. Live PostgreSQL verification when DATABASE_URL is configured (single-stream verify, NULL LEFT JOIN legs, TRUNCATE guard).
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		live, err := postgres.Open(ctx, dsn)
 		if err != nil {
@@ -204,7 +204,7 @@ func TestTamperDetectionPinpointsExactSeqPostgres(t *testing.T) {
 			t.Fatalf("expected clean live PG VerifyIntegrity (head_seq=5), got %+v err=%v", okLive, err)
 		}
 
-		// Verify TRUNCATE trigger blocks truncation (N3).
+		// Verify BEFORE TRUNCATE statement trigger blocks table truncation.
 		if _, err := live.Pool().Exec(ctx, `TRUNCATE ledger_postings, journal_entries`); err == nil {
 			t.Fatalf("expected BEFORE TRUNCATE trigger to reject TRUNCATE")
 		}
