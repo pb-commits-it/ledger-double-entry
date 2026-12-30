@@ -163,6 +163,16 @@ func ValidatePostCommand(cmd PostCommand) (PostCommand, map[string][2]int64, err
 	if err := RejectReservedMetadataKeys(cmd.MetadataJSON); err != nil {
 		return PostCommand{}, nil, err
 	}
+	if cmd.EffectiveAt != nil {
+		eff, err := ValidateEffectiveAt(*cmd.EffectiveAt)
+		if err != nil {
+			return PostCommand{}, nil, err
+		}
+		if _, _, err := ParseMetadataObject(cmd.MetadataJSON); err != nil {
+			return PostCommand{}, nil, err
+		}
+		cmd.EffectiveAt = &eff
+	}
 	if len(cmd.Legs) < 2 {
 		return PostCommand{}, nil, ErrUnbalancedEntry
 	}
@@ -244,6 +254,12 @@ func ComputeTransferRequestHash(cmd PostCommand) [32]byte {
 		_, _ = h.Write(amtBuf[:])
 	}
 	WriteLenPrefixedBytes(h, cmd.MetadataJSON)
+	if cmd.EffectiveAt != nil {
+		_, _ = h.Write([]byte{1})
+		var effBuf [8]byte
+		binary.BigEndian.PutUint64(effBuf[:], uint64(cmd.EffectiveAt.UTC().UnixNano()))
+		_, _ = h.Write(effBuf[:])
+	}
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
 	return sum

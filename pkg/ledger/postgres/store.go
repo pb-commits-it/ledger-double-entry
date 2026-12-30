@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -69,6 +70,13 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, schemaDDL); err != nil {
 		return fmt.Errorf("apply postgres schema: %w", err)
 	}
+	if _, err := s.pool.Exec(ctx,
+		`INSERT INTO tenant_schema_watermarks (tenant_id, effective_date_enforced_from_seq)
+		 SELECT tenant_id, last_seq + 1 FROM tenant_heads
+		 ON CONFLICT (tenant_id) DO NOTHING`,
+	); err != nil {
+		return fmt.Errorf("backfill postgres schema watermarks: %w", err)
+	}
 	return nil
 }
 
@@ -84,6 +92,14 @@ func (s *Store) CreateAccount(ctx context.Context, req ledger.CreateAccountReq) 
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO tenant_heads (tenant_id, last_seq, last_hash) VALUES ($1, 0, $2) ON CONFLICT (tenant_id) DO NOTHING`,
 			validReq.TenantID, zeroHash,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO tenant_schema_watermarks (tenant_id, effective_date_enforced_from_seq)
+			 SELECT tenant_id, last_seq + 1 FROM tenant_heads WHERE tenant_id = $1
+			 ON CONFLICT (tenant_id) DO NOTHING`,
+			validReq.TenantID,
 		); err != nil {
 			return err
 		}
@@ -175,12 +191,43 @@ func (s *Store) PostTransfer(ctx context.Context, cmd ledger.PostCommand) (ledge
 				return err
 			}
 		}
-		var err2 error
-		result, err2 = appendJournalEntryPG(
+		entryMeta := validCmd.MetadataJSON
+		if validCmd.EffectiveAt != nil {
+			entryMeta, err = ledger.EmbedEffectiveAtMetadata(validCmd.MetadataJSON, *validCmd.EffectiveAt)
+			if err != nil {
+				return err
+			}
+		}
+		entry, err2 := appendJournalEntryCorePG(
 			ctx, tx, validCmd.TenantID, ledger.EntryTransfer, validCmd.IdempotencyKey,
-			"", validCmd.Currency, validCmd.Legs, validCmd.MetadataJSON, reqHash,
+			"", validCmd.Currency, validCmd.Legs, entryMeta,
 		)
-		return err2
+		if err2 != nil {
+			return err2
+		}
+		if validCmd.EffectiveAt != nil {
+			eff := *validCmd.EffectiveAt
+			entry.EffectiveAt = &eff
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO journal_entry_effective_dates (tenant_id, entry_seq, effective_ns) VALUES ($1, $2, $3)`,
+				validCmd.TenantID, int64(entry.Seq), eff.UnixNano(),
+			); err != nil {
+				return err
+			}
+		}
+		respBytes, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO idempotency_keys (tenant_id, idem_key, op_type, request_hash, response_json, created_ns)
+			 VALUES ($1, $2, $3, $4, $5, $6)`,
+			validCmd.TenantID, validCmd.IdempotencyKey, ledger.EntryTransfer, reqHash[:], string(respBytes), entry.CommittedAt.UnixNano(),
+		); err != nil {
+			return err
+		}
+		result = entry
+		return nil
 	})
 	if cname, dup := isUniqueViolationPG(err); dup && isIdemConstraint(cname) {
 		if existing, ok, rErr := checkIdempotentJournalPG(ctx, s.pool, validCmd.TenantID, validCmd.IdempotencyKey, reqHash); rErr != nil || ok {

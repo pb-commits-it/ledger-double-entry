@@ -315,7 +315,14 @@ func seedV01PostgresRows(t *testing.T, pool postgres.Pool, tenant string) {
 	}
 }
 
-func runV01UpgradeFXChecks(t *testing.T, name string, eng fxEngineWithBase, tenant string) {
+type upgradeV01Engine interface {
+	ledger.Engine
+	ledger.FXEngine
+	ledger.BatchEngine
+	ledger.ScheduleEngine
+}
+
+func runV01UpgradeChecks(t *testing.T, name string, eng upgradeV01Engine, tenant string) {
 	t.Helper()
 	ctx := context.Background()
 
@@ -350,8 +357,44 @@ func runV01UpgradeFXChecks(t *testing.T, name string, eng fxEngineWithBase, tena
 		t.Fatalf("[%s] unexpected post-upgrade FX conversion: %+v", name, conv)
 	}
 
+	// Effective-dated transfer + atomic batch + scheduled entry lifecycle on upgraded v0.1 tenant.
+	eff := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := eng.PostTransfer(ctx, ledger.PostCommand{
+		TenantID: tenant, IdempotencyKey: "v02-eff-after-upgrade", Currency: "USD", EffectiveAt: &eff,
+		Legs: []ledger.Leg{
+			{AccountID: "acct_alice_usd", Direction: ledger.Debit, AmountMinor: 100},
+			{AccountID: "acct_bob_usd", Direction: ledger.Credit, AmountMinor: 100},
+		},
+	}); err != nil {
+		t.Fatalf("[%s] effective-dated PostTransfer after upgrade: %v", name, err)
+	}
+	if _, err := eng.PostBatch(ctx, ledger.BatchCommand{
+		TenantID: tenant, IdempotencyKey: "v02-batch-after-upgrade",
+		Entries: []ledger.BatchEntrySpec{
+			{Currency: "USD", EffectiveAt: &eff, Legs: []ledger.Leg{
+				{AccountID: "acct_alice_usd", Direction: ledger.Debit, AmountMinor: 50},
+				{AccountID: "acct_bob_usd", Direction: ledger.Credit, AmountMinor: 50},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("[%s] PostBatch after upgrade: %v", name, err)
+	}
+	if _, err := eng.ScheduleEntry(ctx, ledger.ScheduledEntryCommand{
+		TenantID: tenant, ScheduleID: "v02_sch_upgrade", IdempotencyKey: "v02-sch-upgrade",
+		Currency: "USD", EffectiveAt: time.Now().UTC().Add(-time.Minute),
+		Legs: []ledger.Leg{
+			{AccountID: "acct_alice_usd", Direction: ledger.Debit, AmountMinor: 25},
+			{AccountID: "acct_bob_usd", Direction: ledger.Credit, AmountMinor: 25},
+		},
+	}); err != nil {
+		t.Fatalf("[%s] ScheduleEntry after upgrade: %v", name, err)
+	}
+	if m, err := eng.MaterializeScheduledEntries(ctx, tenant, time.Now().UTC(), 10); err != nil || m.Posted != 1 {
+		t.Fatalf("[%s] MaterializeScheduledEntries after upgrade: m=%+v err=%v", name, m, err)
+	}
+
 	rec1, err := eng.VerifyIntegrity(ctx, tenant)
-	if err != nil || !rec1.Verified || rec1.HeadSeq != 5 {
+	if err != nil || !rec1.Verified || rec1.HeadSeq != 8 {
 		t.Fatalf("[%s] post-upgrade VerifyIntegrity failed: rec=%+v err=%v", name, rec1, err)
 	}
 }
@@ -367,7 +410,7 @@ func TestUpgradeFromV01Database(t *testing.T) {
 		t.Fatalf("sqlite.Open upgraded v0.1 DB: %v", err)
 	}
 	defer sq.Close()
-	runV01UpgradeFXChecks(t, "sqlite-v01-upgrade", sq, "t_v01_sq")
+	runV01UpgradeChecks(t, "sqlite-v01-upgrade", sq, "t_v01_sq")
 
 	// 2. testpgsim upgraded from v0.1 state.
 	sim := testpgsim.NewPool(testpgsim.Options{EnforceByteLockOrder: true})
@@ -377,7 +420,7 @@ func TestUpgradeFromV01Database(t *testing.T) {
 	if err := pgSim.Migrate(ctx); err != nil {
 		t.Fatalf("pgSim.Migrate on v0.1 state: %v", err)
 	}
-	runV01UpgradeFXChecks(t, "testpgsim-v01-upgrade", pgSim, "t_v01_sim")
+	runV01UpgradeChecks(t, "testpgsim-v01-upgrade", pgSim, "t_v01_sim")
 
 	// 3. Live PostgreSQL when DATABASE_URL is configured.
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
@@ -391,6 +434,6 @@ func TestUpgradeFromV01Database(t *testing.T) {
 		if err := live.Migrate(ctx); err != nil {
 			t.Fatalf("live.Migrate after v0.1 seed: %v", err)
 		}
-		runV01UpgradeFXChecks(t, "live-postgres-v01-upgrade", live, tenant)
+		runV01UpgradeChecks(t, "live-postgres-v01-upgrade", live, tenant)
 	}
 }

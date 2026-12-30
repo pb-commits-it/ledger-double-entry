@@ -107,34 +107,67 @@ type fxConvRec struct {
 	committedNs             int64
 }
 
+type effectiveDateRec struct {
+	tenantID    string
+	entrySeq    int64
+	effectiveNs int64
+}
+
+type scheduledRec struct {
+	tenantID       string
+	scheduleID     string
+	idemKey        string
+	currency       string
+	legsJSON       string
+	metadataJSON   string
+	effectiveNs    int64
+	status         string
+	postedEntryID  string
+	postedEntrySeq int64
+	failureReason  string
+	createdNs      int64
+	updatedNs      int64
+}
+
 type dbState struct {
-	migrated        bool
-	triggersEnabled bool
-	heads           map[string]tenantHeadRec
-	accounts        map[string]accountRec // key: tenant + "\x00" + accountID
-	entries         map[string][]journalRec
-	postings        map[string][]postingRec
-	fxConversions   map[string][]fxConvRec
-	holds           map[string]holdRec // key: tenant + "\x00" + holdID
-	holdIdems       map[string]string  // key: tenant + "\x00" + idemKey -> holdID
-	idems           map[string]idemRec // key: tenant + "\x00" + idemKey
+	migrated         bool
+	triggersEnabled  bool
+	heads            map[string]tenantHeadRec
+	schemaWatermarks map[string]int64
+	accounts         map[string]accountRec // key: tenant + "\x00" + accountID
+	entries          map[string][]journalRec
+	postings         map[string][]postingRec
+	fxConversions    map[string][]fxConvRec
+	effectiveDates   map[string][]effectiveDateRec
+	holds            map[string]holdRec      // key: tenant + "\x00" + holdID
+	holdIdems        map[string]string       // key: tenant + "\x00" + idemKey -> holdID
+	scheduled        map[string]scheduledRec // key: tenant + "\x00" + scheduleID
+	scheduledIdems   map[string]string       // key: tenant + "\x00" + idemKey -> scheduleID
+	idems            map[string]idemRec      // key: tenant + "\x00" + idemKey
 }
 
 func cloneState(src *dbState) *dbState {
 	dst := &dbState{
-		migrated:        src.migrated,
-		triggersEnabled: src.triggersEnabled,
-		heads:           make(map[string]tenantHeadRec, len(src.heads)),
-		accounts:        make(map[string]accountRec, len(src.accounts)),
-		entries:         make(map[string][]journalRec, len(src.entries)),
-		postings:        make(map[string][]postingRec, len(src.postings)),
-		fxConversions:   make(map[string][]fxConvRec, len(src.fxConversions)),
-		holds:           make(map[string]holdRec, len(src.holds)),
-		holdIdems:       make(map[string]string, len(src.holdIdems)),
-		idems:           src.idems,
+		migrated:         src.migrated,
+		triggersEnabled:  src.triggersEnabled,
+		heads:            make(map[string]tenantHeadRec, len(src.heads)),
+		schemaWatermarks: make(map[string]int64, len(src.schemaWatermarks)),
+		accounts:         make(map[string]accountRec, len(src.accounts)),
+		entries:          make(map[string][]journalRec, len(src.entries)),
+		postings:         make(map[string][]postingRec, len(src.postings)),
+		fxConversions:    make(map[string][]fxConvRec, len(src.fxConversions)),
+		effectiveDates:   make(map[string][]effectiveDateRec, len(src.effectiveDates)),
+		holds:            make(map[string]holdRec, len(src.holds)),
+		holdIdems:        make(map[string]string, len(src.holdIdems)),
+		scheduled:        make(map[string]scheduledRec, len(src.scheduled)),
+		scheduledIdems:   make(map[string]string, len(src.scheduledIdems)),
+		idems:            src.idems,
 	}
 	for k, v := range src.heads {
 		dst.heads[k] = v
+	}
+	for k, v := range src.schemaWatermarks {
+		dst.schemaWatermarks[k] = v
 	}
 	for k, v := range src.accounts {
 		dst.accounts[k] = v
@@ -166,11 +199,26 @@ func cloneState(src *dbState) *dbState {
 			dst.fxConversions[k] = cp
 		}
 	}
+	for k, list := range src.effectiveDates {
+		if src.triggersEnabled {
+			dst.effectiveDates[k] = list[:len(list):len(list)]
+		} else {
+			cp := make([]effectiveDateRec, len(list))
+			copy(cp, list)
+			dst.effectiveDates[k] = cp
+		}
+	}
 	for k, v := range src.holds {
 		dst.holds[k] = v
 	}
 	for k, v := range src.holdIdems {
 		dst.holdIdems[k] = v
+	}
+	for k, v := range src.scheduled {
+		dst.scheduled[k] = v
+	}
+	for k, v := range src.scheduledIdems {
+		dst.scheduledIdems[k] = v
 	}
 	return dst
 }
@@ -187,15 +235,19 @@ func NewPool(opts Options) *Pool {
 	return &Pool{
 		opts: opts,
 		state: &dbState{
-			triggersEnabled: true,
-			heads:           make(map[string]tenantHeadRec),
-			accounts:        make(map[string]accountRec),
-			entries:         make(map[string][]journalRec),
-			postings:        make(map[string][]postingRec),
-			fxConversions:   make(map[string][]fxConvRec),
-			holds:           make(map[string]holdRec),
-			holdIdems:       make(map[string]string),
-			idems:           make(map[string]idemRec),
+			triggersEnabled:  true,
+			heads:            make(map[string]tenantHeadRec),
+			schemaWatermarks: make(map[string]int64),
+			accounts:         make(map[string]accountRec),
+			entries:          make(map[string][]journalRec),
+			postings:         make(map[string][]postingRec),
+			fxConversions:    make(map[string][]fxConvRec),
+			effectiveDates:   make(map[string][]effectiveDateRec),
+			holds:            make(map[string]holdRec),
+			holdIdems:        make(map[string]string),
+			scheduled:        make(map[string]scheduledRec),
+			scheduledIdems:   make(map[string]string),
+			idems:            make(map[string]idemRec),
 		},
 	}
 }

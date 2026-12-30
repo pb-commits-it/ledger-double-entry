@@ -43,7 +43,8 @@ func isIdemConstraint(name string) bool {
 	return name == "idempotency_keys_pkey" ||
 		name == "journal_entries_tenant_id_idempotency_key_key" ||
 		name == "holds_tenant_id_idempotency_key_key" ||
-		name == "fx_conversions_tenant_id_idempotency_key_key"
+		name == "fx_conversions_tenant_id_idempotency_key_key" ||
+		name == "scheduled_entries_tenant_id_idempotency_key_key"
 }
 
 // withRetryTx executes fn inside a PostgreSQL transaction and transparently retries

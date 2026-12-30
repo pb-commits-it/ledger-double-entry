@@ -82,39 +82,56 @@ type auditedFXEntry struct {
 // ChainAuditor performs O(accounts)-memory streaming verification of a tenant's hash chain,
 // double-entry leg balance, active-hold pending buckets, and per-currency trial balance.
 type ChainAuditor struct {
-	tenantID        string
-	headSeq         uint64
-	headHash        [32]byte
-	expectedSeq     uint64
-	prevHash        [32]byte
-	entriesChecked  uint64
-	holdsChecked    int
-	accountsChecked int
-	seenAccounts    map[string]bool
-	calcPostedDeb   map[string]int64
-	calcPostedCred  map[string]int64
-	calcPendDeb     map[string]int64
-	calcPendCred    map[string]int64
-	trialByCurr     map[string]*CurrencyTrialBalance
-	fxEntries       map[uint64]*auditedFXEntry
-	corruptedSeq    uint64
-	violation       string
+	tenantID         string
+	headSeq          uint64
+	headHash         [32]byte
+	expectedSeq      uint64
+	prevHash         [32]byte
+	entriesChecked   uint64
+	holdsChecked     int
+	accountsChecked  int
+	seenAccounts     map[string]bool
+	calcPostedDeb    map[string]int64
+	calcPostedCred   map[string]int64
+	calcPendDeb      map[string]int64
+	calcPendCred     map[string]int64
+	trialByCurr      map[string]*CurrencyTrialBalance
+	fxEntries        map[uint64]*auditedFXEntry
+	effectiveFromSeq uint64
+	parsedEffDates   map[uint64]int64
+	requiredEffDates map[uint64]bool
+	matchedEffDates  map[uint64]bool
+	corruptedSeq     uint64
+	violation        string
 }
 
 func NewChainAuditor(tenantID string, headSeq uint64, headHash [32]byte) *ChainAuditor {
 	return &ChainAuditor{
-		tenantID:       tenantID,
-		headSeq:        headSeq,
-		headHash:       headHash,
-		expectedSeq:    1,
-		seenAccounts:   make(map[string]bool),
-		calcPostedDeb:  make(map[string]int64),
-		calcPostedCred: make(map[string]int64),
-		calcPendDeb:    make(map[string]int64),
-		calcPendCred:   make(map[string]int64),
-		trialByCurr:    make(map[string]*CurrencyTrialBalance),
-		fxEntries:      make(map[uint64]*auditedFXEntry),
+		tenantID:         tenantID,
+		headSeq:          headSeq,
+		headHash:         headHash,
+		expectedSeq:      1,
+		seenAccounts:     make(map[string]bool),
+		calcPostedDeb:    make(map[string]int64),
+		calcPostedCred:   make(map[string]int64),
+		calcPendDeb:      make(map[string]int64),
+		calcPendCred:     make(map[string]int64),
+		trialByCurr:      make(map[string]*CurrencyTrialBalance),
+		fxEntries:        make(map[uint64]*auditedFXEntry),
+		effectiveFromSeq: 1,
+		parsedEffDates:   make(map[uint64]int64),
+		requiredEffDates: make(map[uint64]bool),
+		matchedEffDates:  make(map[uint64]bool),
 	}
+}
+
+// SetEffectiveDateWatermark configures the lowest sequence number at which v0.2 metadata
+// invariants and effective-date bijection are strictly enforced.
+func (a *ChainAuditor) SetEffectiveDateWatermark(fromSeq uint64) {
+	if fromSeq < 1 {
+		fromSeq = 1
+	}
+	a.effectiveFromSeq = fromSeq
 }
 
 func (a *ChainAuditor) fail(seq uint64, reason string) error {
@@ -231,6 +248,21 @@ func (a *ChainAuditor) FeedEntry(
 			canonicalLegs: CanonicalizeLegs(legs),
 			terms:         terms,
 		}
+	} else if seq >= a.effectiveFromSeq && HasTopLevelMetadataKey(metadataJSON, "_fx") {
+		return a.fail(seq, fmt.Sprintf("seq %d non-FX entry illegally carries reserved _fx metadata", seq))
+	}
+
+	effNs, hasEff, effErr := ParseEffectiveAtMetadata(metadataJSON)
+	if seq >= a.effectiveFromSeq {
+		if effErr != nil {
+			return a.fail(seq, fmt.Sprintf("seq %d malformed _effective_at metadata: %v", seq, effErr))
+		}
+		if hasEff {
+			a.parsedEffDates[seq] = effNs
+			a.requiredEffDates[seq] = true
+		}
+	} else if hasEff && effErr == nil {
+		a.parsedEffDates[seq] = effNs
 	}
 
 	a.prevHash = expected

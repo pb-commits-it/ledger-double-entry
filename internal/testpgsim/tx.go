@@ -105,6 +105,22 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 		}
 		return pgconn.NewCommandTag("INSERT 0 1"), nil
 
+	case strings.HasPrefix(norm, "insert into tenant_schema_watermarks"):
+		if strings.Contains(norm, "where tenant_id = $1") {
+			tID := args[0].(string)
+			if _, ok := t.working.schemaWatermarks[tID]; !ok {
+				head := t.working.heads[tID]
+				t.working.schemaWatermarks[tID] = head.lastSeq + 1
+			}
+		} else {
+			for tID, head := range t.working.heads {
+				if _, ok := t.working.schemaWatermarks[tID]; !ok {
+					t.working.schemaWatermarks[tID] = head.lastSeq + 1
+				}
+			}
+		}
+		return pgconn.NewCommandTag("INSERT 0 1"), nil
+
 	case strings.HasPrefix(norm, "insert into accounts"):
 		tID, aID := args[0].(string), args[1].(string)
 		k := key2(tID, aID)
@@ -155,6 +171,39 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 
 	case strings.HasPrefix(norm, "insert into fx_conversions"):
 		return t.execInsertFXConversion(args)
+
+	case strings.HasPrefix(norm, "insert into journal_entry_effective_dates"):
+		return t.execInsertEffectiveDate(args)
+
+	case strings.HasPrefix(norm, "insert into scheduled_entries"):
+		return t.execInsertScheduled(args)
+
+	case strings.HasPrefix(norm, "update scheduled_entries set status = $1, posted_entry_id = $2, posted_entry_seq = $3, updated_ns = $4"):
+		k := key2(args[4].(string), args[5].(string))
+		sr := t.working.scheduled[k]
+		sr.status = args[0].(string)
+		sr.postedEntryID = args[1].(string)
+		sr.postedEntrySeq = args[2].(int64)
+		sr.updatedNs = args[3].(int64)
+		t.working.scheduled[k] = sr
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+
+	case strings.HasPrefix(norm, "update scheduled_entries set status = $1, failure_reason = $2, updated_ns = $3"):
+		k := key2(args[3].(string), args[4].(string))
+		sr := t.working.scheduled[k]
+		sr.status = args[0].(string)
+		sr.failureReason = args[1].(string)
+		sr.updatedNs = args[2].(int64)
+		t.working.scheduled[k] = sr
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+
+	case strings.HasPrefix(norm, "update scheduled_entries set status = $1, updated_ns = $2"):
+		k := key2(args[2].(string), args[3].(string))
+		sr := t.working.scheduled[k]
+		sr.status = args[0].(string)
+		sr.updatedNs = args[1].(int64)
+		t.working.scheduled[k] = sr
+		return pgconn.NewCommandTag("UPDATE 1"), nil
 
 	case strings.HasPrefix(norm, "update tenant_heads set last_seq"):
 		tID := args[2].(string)
@@ -207,6 +256,8 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 	case strings.HasPrefix(norm, "update ledger_postings"), strings.HasPrefix(norm, "delete from ledger_postings"),
 		strings.HasPrefix(norm, "update journal_entries"), strings.HasPrefix(norm, "delete from journal_entries"),
 		strings.HasPrefix(norm, "update fx_conversions"), strings.HasPrefix(norm, "delete from fx_conversions"),
+		strings.HasPrefix(norm, "update journal_entry_effective_dates"), strings.HasPrefix(norm, "delete from journal_entry_effective_dates"),
+		strings.HasPrefix(norm, "update tenant_schema_watermarks"), strings.HasPrefix(norm, "delete from tenant_schema_watermarks"),
 		strings.HasPrefix(norm, "truncate"):
 		if t.working.triggersEnabled {
 			return pgconn.CommandTag{}, pgImmutableViolation("ledger table is append-only")

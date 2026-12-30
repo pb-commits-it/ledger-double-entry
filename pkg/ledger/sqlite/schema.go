@@ -120,6 +120,67 @@ CREATE TABLE IF NOT EXISTS fx_conversions (
     FOREIGN KEY (tenant_id, dest_entry_seq) REFERENCES journal_entries(tenant_id, seq)
 );
 
+CREATE TABLE IF NOT EXISTS journal_entry_effective_dates (
+    tenant_id    TEXT NOT NULL,
+    entry_seq    INTEGER NOT NULL CHECK (entry_seq >= 1),
+    effective_ns INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, entry_seq),
+    FOREIGN KEY (tenant_id, entry_seq) REFERENCES journal_entries(tenant_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_effective_dates_tenant_ts
+    ON journal_entry_effective_dates(tenant_id, effective_ns, entry_seq);
+
+CREATE TABLE IF NOT EXISTS tenant_schema_watermarks (
+    tenant_id                       TEXT PRIMARY KEY,
+    effective_date_enforced_from_seq INTEGER NOT NULL CHECK (effective_date_enforced_from_seq >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_entries (
+    tenant_id        TEXT NOT NULL,
+    schedule_id      TEXT NOT NULL,
+    idempotency_key  TEXT NOT NULL,
+    currency         TEXT NOT NULL,
+    legs_json        TEXT NOT NULL,
+    metadata_json    TEXT NOT NULL DEFAULT '{}',
+    effective_ns     INTEGER NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('pending', 'posted', 'failed', 'canceled')),
+    posted_entry_id  TEXT NOT NULL DEFAULT '',
+    posted_entry_seq INTEGER NOT NULL DEFAULT 0 CHECK (posted_entry_seq >= 0),
+    failure_reason   TEXT NOT NULL DEFAULT '',
+    created_ns       INTEGER NOT NULL,
+    updated_ns       INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, schedule_id),
+    UNIQUE (tenant_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_scheduled_entries_due
+    ON scheduled_entries(status, effective_ns, tenant_id, schedule_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_effective_dates_no_update
+BEFORE UPDATE ON journal_entry_effective_dates
+BEGIN
+    SELECT RAISE(ABORT, 'ledger: journal_entry_effective_dates is append-only; UPDATE prohibited');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_effective_dates_no_delete
+BEFORE DELETE ON journal_entry_effective_dates
+BEGIN
+    SELECT RAISE(ABORT, 'ledger: journal_entry_effective_dates is append-only; DELETE prohibited');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_schema_watermarks_no_update
+BEFORE UPDATE ON tenant_schema_watermarks
+BEGIN
+    SELECT RAISE(ABORT, 'ledger: tenant_schema_watermarks is append-only; UPDATE prohibited');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_schema_watermarks_no_delete
+BEFORE DELETE ON tenant_schema_watermarks
+BEGIN
+    SELECT RAISE(ABORT, 'ledger: tenant_schema_watermarks is append-only; DELETE prohibited');
+END;
+
 CREATE TRIGGER IF NOT EXISTS trg_fx_conversions_no_update
 BEFORE UPDATE ON fx_conversions
 BEGIN

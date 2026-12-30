@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -63,6 +64,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schemaDDL); err != nil {
 		return fmt.Errorf("apply sqlite schema: %w", err)
 	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO tenant_schema_watermarks (tenant_id, effective_date_enforced_from_seq)
+		 SELECT tenant_id, last_seq + 1 FROM tenant_heads`,
+	); err != nil {
+		return fmt.Errorf("backfill sqlite schema watermarks: %w", err)
+	}
 	return nil
 }
 
@@ -85,6 +92,13 @@ func (s *Store) CreateAccount(ctx context.Context, req ledger.CreateAccountReq) 
 		if _, err := conn.ExecContext(ctx,
 			`INSERT INTO tenant_heads (tenant_id, last_seq, last_hash) VALUES (?, 0, ?) ON CONFLICT(tenant_id) DO NOTHING`,
 			validReq.TenantID, zeroHash,
+		); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx,
+			`INSERT OR IGNORE INTO tenant_schema_watermarks (tenant_id, effective_date_enforced_from_seq)
+			 SELECT tenant_id, last_seq + 1 FROM tenant_heads WHERE tenant_id = ?`,
+			validReq.TenantID,
 		); err != nil {
 			return err
 		}
@@ -176,12 +190,43 @@ func (s *Store) PostTransfer(ctx context.Context, cmd ledger.PostCommand) (ledge
 				return err
 			}
 		}
-		var err2 error
-		result, err2 = appendJournalEntrySQLite(
+		entryMeta := validCmd.MetadataJSON
+		if validCmd.EffectiveAt != nil {
+			entryMeta, err = ledger.EmbedEffectiveAtMetadata(validCmd.MetadataJSON, *validCmd.EffectiveAt)
+			if err != nil {
+				return err
+			}
+		}
+		entry, err2 := appendJournalEntryCoreSQLite(
 			ctx, conn, validCmd.TenantID, ledger.EntryTransfer, validCmd.IdempotencyKey,
-			"", validCmd.Currency, validCmd.Legs, validCmd.MetadataJSON, reqHash,
+			"", validCmd.Currency, validCmd.Legs, entryMeta,
 		)
-		return err2
+		if err2 != nil {
+			return err2
+		}
+		if validCmd.EffectiveAt != nil {
+			eff := *validCmd.EffectiveAt
+			entry.EffectiveAt = &eff
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO journal_entry_effective_dates (tenant_id, entry_seq, effective_ns) VALUES (?, ?, ?)`,
+				validCmd.TenantID, int64(entry.Seq), eff.UnixNano(),
+			); err != nil {
+				return err
+			}
+		}
+		respBytes, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO idempotency_keys (tenant_id, idem_key, op_type, request_hash, response_json, created_ns)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			validCmd.TenantID, validCmd.IdempotencyKey, ledger.EntryTransfer, reqHash[:], string(respBytes), entry.CommittedAt.UnixNano(),
+		); err != nil {
+			return err
+		}
+		result = entry
+		return nil
 	})
 	return result, err
 }

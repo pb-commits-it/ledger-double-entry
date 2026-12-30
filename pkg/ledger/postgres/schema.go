@@ -120,6 +120,43 @@ CREATE TABLE IF NOT EXISTS fx_conversions (
     FOREIGN KEY (tenant_id, dest_entry_seq) REFERENCES journal_entries(tenant_id, seq)
 );
 
+CREATE TABLE IF NOT EXISTS journal_entry_effective_dates (
+    tenant_id    TEXT NOT NULL,
+    entry_seq    BIGINT NOT NULL CHECK (entry_seq >= 1),
+    effective_ns BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id, entry_seq),
+    FOREIGN KEY (tenant_id, entry_seq) REFERENCES journal_entries(tenant_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_effective_dates_tenant_ts
+    ON journal_entry_effective_dates(tenant_id, effective_ns, entry_seq);
+
+CREATE TABLE IF NOT EXISTS tenant_schema_watermarks (
+    tenant_id                       TEXT PRIMARY KEY,
+    effective_date_enforced_from_seq BIGINT NOT NULL CHECK (effective_date_enforced_from_seq >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_entries (
+    tenant_id        TEXT NOT NULL,
+    schedule_id      TEXT NOT NULL,
+    idempotency_key  TEXT NOT NULL,
+    currency         TEXT NOT NULL,
+    legs_json        TEXT NOT NULL,
+    metadata_json    TEXT NOT NULL DEFAULT '{}',
+    effective_ns     BIGINT NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('pending', 'posted', 'failed', 'canceled')),
+    posted_entry_id  TEXT NOT NULL DEFAULT '',
+    posted_entry_seq BIGINT NOT NULL DEFAULT 0 CHECK (posted_entry_seq >= 0),
+    failure_reason   TEXT NOT NULL DEFAULT '',
+    created_ns       BIGINT NOT NULL,
+    updated_ns       BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id, schedule_id),
+    UNIQUE (tenant_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_scheduled_entries_due
+    ON scheduled_entries(status, effective_ns, tenant_id, schedule_id);
+
 CREATE OR REPLACE FUNCTION ledger_prevent_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -158,5 +195,25 @@ FOR EACH ROW EXECUTE FUNCTION ledger_prevent_mutation();
 DROP TRIGGER IF EXISTS trg_fx_conversions_no_truncate ON fx_conversions;
 CREATE TRIGGER trg_fx_conversions_no_truncate
 BEFORE TRUNCATE ON fx_conversions
+FOR EACH STATEMENT EXECUTE FUNCTION ledger_prevent_mutation();
+
+DROP TRIGGER IF EXISTS trg_effective_dates_immutable ON journal_entry_effective_dates;
+CREATE TRIGGER trg_effective_dates_immutable
+BEFORE UPDATE OR DELETE ON journal_entry_effective_dates
+FOR EACH ROW EXECUTE FUNCTION ledger_prevent_mutation();
+
+DROP TRIGGER IF EXISTS trg_effective_dates_no_truncate ON journal_entry_effective_dates;
+CREATE TRIGGER trg_effective_dates_no_truncate
+BEFORE TRUNCATE ON journal_entry_effective_dates
+FOR EACH STATEMENT EXECUTE FUNCTION ledger_prevent_mutation();
+
+DROP TRIGGER IF EXISTS trg_schema_watermarks_immutable ON tenant_schema_watermarks;
+CREATE TRIGGER trg_schema_watermarks_immutable
+BEFORE UPDATE OR DELETE ON tenant_schema_watermarks
+FOR EACH ROW EXECUTE FUNCTION ledger_prevent_mutation();
+
+DROP TRIGGER IF EXISTS trg_schema_watermarks_no_truncate ON tenant_schema_watermarks;
+CREATE TRIGGER trg_schema_watermarks_no_truncate
+BEFORE TRUNCATE ON tenant_schema_watermarks
 FOR EACH STATEMENT EXECUTE FUNCTION ledger_prevent_mutation();
 `

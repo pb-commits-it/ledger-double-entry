@@ -23,6 +23,7 @@ type transferReq struct {
 	Currency       string          `json:"currency"`
 	Legs           []ledger.Leg    `json:"legs"`
 	Metadata       json.RawMessage `json:"metadata,omitempty"`
+	EffectiveAt    *time.Time      `json:"effective_at,omitempty"`
 }
 
 type holdReq struct {
@@ -71,4 +72,37 @@ type fxConvertReq struct {
 	RateDen                 int64               `json:"rate_den"`
 	RoundingMode            ledger.RoundingMode `json:"rounding_mode"`
 	Metadata                json.RawMessage     `json:"metadata,omitempty"`
+}
+
+type batchEntryReq struct {
+	Currency    string          `json:"currency"`
+	Legs        []ledger.Leg    `json:"legs"`
+	Metadata    json.RawMessage `json:"metadata,omitempty"`
+	EffectiveAt *time.Time      `json:"effective_at,omitempty"`
+}
+
+type batchReq struct {
+	TenantID       string          `json:"tenant_id"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+	Entries        []batchEntryReq `json:"entries"`
+}
+
+type scheduleReq struct {
+	TenantID       string          `json:"tenant_id"`
+	ScheduleID     string          `json:"schedule_id,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+	Currency       string          `json:"currency"`
+	Legs           []ledger.Leg    `json:"legs"`
+	EffectiveAt    time.Time       `json:"effective_at"`
+	Metadata       json.RawMessage `json:"metadata,omitempty"`
+}
+
+type materializeReq struct {
+	TenantID string `json:"tenant_id"`
+	Limit    int    `json:"limit,omitempty"`
+}
+
+type cancelScheduleReq struct {
+	TenantID       string `json:"tenant_id"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }

@@ -98,7 +98,61 @@ func (t *simTx) execInsertFXConversion(args []any) (pgconn.CommandTag, error) {
 	return pgconn.NewCommandTag("INSERT 0 1"), nil
 }
 
+func (t *simTx) execInsertEffectiveDate(args []any) (pgconn.CommandTag, error) {
+	tID, seq, effNs := args[0].(string), args[1].(int64), args[2].(int64)
+	for _, existing := range t.working.effectiveDates[tID] {
+		if existing.entrySeq == seq {
+			return pgconn.CommandTag{}, pgUniqueViolation("journal_entry_effective_dates_pkey")
+		}
+	}
+	t.working.effectiveDates[tID] = append(t.working.effectiveDates[tID], effectiveDateRec{
+		tenantID: tID, entrySeq: seq, effectiveNs: effNs,
+	})
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+
+func (t *simTx) execInsertScheduled(args []any) (pgconn.CommandTag, error) {
+	tID, sID, idem := args[0].(string), args[1].(string), args[2].(string)
+	sk := key2(tID, sID)
+	ik := key2(tID, idem)
+	if _, ok := t.working.scheduled[sk]; ok {
+		return pgconn.CommandTag{}, pgUniqueViolation("scheduled_entries_pkey")
+	}
+	if _, ok := t.working.scheduledIdems[ik]; ok {
+		return pgconn.CommandTag{}, pgUniqueViolation("scheduled_entries_tenant_id_idempotency_key_key")
+	}
+	t.working.scheduled[sk] = scheduledRec{
+		tenantID: tID, scheduleID: sID, idemKey: idem,
+		currency: args[3].(string), legsJSON: args[4].(string),
+		metadataJSON: args[5].(string), effectiveNs: args[6].(int64),
+		status: args[7].(string), createdNs: args[8].(int64), updatedNs: args[9].(int64),
+	}
+	t.working.scheduledIdems[ik] = sID
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+
 func (t *simTx) execTamperOnly(norm string, args []any) (pgconn.CommandTag, error) {
+	if strings.HasPrefix(norm, "update journal_entry_effective_dates set effective_ns = $1 where tenant_id = $2 and entry_seq = $3") {
+		tID, seq := args[1].(string), args[2].(int64)
+		list := t.working.effectiveDates[tID]
+		for i := range list {
+			if list[i].entrySeq == seq {
+				list[i].effectiveNs = args[0].(int64)
+			}
+		}
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	}
+	if strings.HasPrefix(norm, "delete from journal_entry_effective_dates where tenant_id = $1 and entry_seq = $2") {
+		tID, seq := args[0].(string), args[1].(int64)
+		t.working.effectiveDates[tID] = slices.DeleteFunc(t.working.effectiveDates[tID], func(r effectiveDateRec) bool {
+			return r.entrySeq == seq
+		})
+		return pgconn.NewCommandTag("DELETE 1"), nil
+	}
+	if strings.HasPrefix(norm, "update tenant_schema_watermarks set effective_date_enforced_from_seq = $1 where tenant_id = $2") {
+		t.working.schemaWatermarks[args[1].(string)] = args[0].(int64)
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	}
 	if strings.HasPrefix(norm, "update fx_conversions set fee_minor = $1, net_source_minor = $2, rate_den = $3 where tenant_id = $4 and conversion_id = $5") {
 		tID, convID := args[3].(string), args[4].(string)
 		list := t.working.fxConversions[tID]

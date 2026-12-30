@@ -38,6 +38,18 @@ func (s *Store) VerifyIntegrity(ctx context.Context, tenantID string) (ledger.Au
 	copy(headHash[:], headHashBytes)
 	auditor := ledger.NewChainAuditor(tID, uint64(headSeqI64), headHash)
 
+	var watermarkSeq int64 = 1
+	wErr := roTx.QueryRowContext(ctx,
+		`SELECT effective_date_enforced_from_seq FROM tenant_schema_watermarks WHERE tenant_id = ?`, tID,
+	).Scan(&watermarkSeq)
+	if wErr != nil && !errors.Is(wErr, sql.ErrNoRows) {
+		return ledger.AuditReceipt{}, wErr
+	}
+	if watermarkSeq < 1 {
+		watermarkSeq = 1
+	}
+	auditor.SetEffectiveDateWatermark(uint64(watermarkSeq))
+
 	jRows, err := roTx.QueryContext(ctx,
 		`SELECT e.seq, e.entry_id, e.entry_type, e.idempotency_key, e.hold_id,
 		        e.currency, e.metadata_json, e.committed_ns, e.prev_hash, e.entry_hash,
@@ -172,6 +184,32 @@ func (s *Store) VerifyIntegrity(ctx context.Context, tenantID string) (ledger.Au
 		return auditor.Receipt(), ledger.ErrIntegrityViolation
 	}
 	if err := fxRows.Err(); err != nil {
+		return ledger.AuditReceipt{}, err
+	}
+
+	effRows, err := roTx.QueryContext(ctx,
+		`SELECT entry_seq, effective_ns FROM journal_entry_effective_dates WHERE tenant_id = ? ORDER BY entry_seq ASC`, tID,
+	)
+	if err != nil {
+		return ledger.AuditReceipt{}, err
+	}
+	var effErr error
+	for effRows.Next() {
+		var seqI64, effNs int64
+		if sErr := effRows.Scan(&seqI64, &effNs); sErr != nil {
+			_ = effRows.Close()
+			return ledger.AuditReceipt{}, sErr
+		}
+		if fErr := auditor.FeedEffectiveDate(uint64(seqI64), effNs); fErr != nil {
+			effErr = fErr
+			break
+		}
+	}
+	_ = effRows.Close()
+	if effErr != nil {
+		return auditor.Receipt(), ledger.ErrIntegrityViolation
+	}
+	if err := effRows.Err(); err != nil {
 		return ledger.AuditReceipt{}, err
 	}
 

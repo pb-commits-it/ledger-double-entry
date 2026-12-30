@@ -44,11 +44,12 @@ type Account struct {
 }
 
 type PostCommand struct {
-	TenantID       string `json:"tenant_id"`
-	IdempotencyKey string `json:"idempotency_key"`
-	Currency       string `json:"currency"`
-	Legs           []Leg  `json:"legs"`
-	MetadataJSON   []byte `json:"metadata,omitempty"`
+	TenantID       string     `json:"tenant_id"`
+	IdempotencyKey string     `json:"idempotency_key"`
+	Currency       string     `json:"currency"`
+	Legs           []Leg      `json:"legs"`
+	MetadataJSON   []byte     `json:"metadata,omitempty"`
+	EffectiveAt    *time.Time `json:"effective_at,omitempty"`
 }
 
 type JournalEntry struct {
@@ -61,6 +62,7 @@ type JournalEntry struct {
 	Currency       string          `json:"currency"`
 	Legs           []Leg           `json:"legs"`
 	MetadataJSON   json.RawMessage `json:"metadata,omitempty"`
+	EffectiveAt    *time.Time      `json:"effective_at,omitempty"`
 	PrevHash       string          `json:"prev_hash"`
 	EntryHash      string          `json:"entry_hash"`
 	CommittedAt    time.Time       `json:"committed_at"`

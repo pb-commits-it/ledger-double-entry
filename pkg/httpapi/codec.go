@@ -92,12 +92,16 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 
 func writeDomainError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, ledger.ErrAccountNotFound), errors.Is(err, ledger.ErrHoldNotFound):
+	case errors.Is(err, ledger.ErrAccountNotFound),
+		errors.Is(err, ledger.ErrHoldNotFound),
+		errors.Is(err, ledger.ErrScheduleNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, ledger.ErrIdempotencyConflict),
 		errors.Is(err, ledger.ErrAccountExists),
 		errors.Is(err, ledger.ErrHoldExists),
-		errors.Is(err, ledger.ErrHoldNotActive):
+		errors.Is(err, ledger.ErrHoldNotActive),
+		errors.Is(err, ledger.ErrScheduleExists),
+		errors.Is(err, ledger.ErrScheduleNotPending):
 		writeErr(w, http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, ledger.ErrInsufficientFunds),
 		errors.Is(err, ledger.ErrUnbalancedEntry),

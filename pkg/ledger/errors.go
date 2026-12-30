@@ -37,4 +37,10 @@ var (
 	ErrImmutableLedger = errors.New("ledger: append-only ledger table cannot be modified")
 	// ErrIntegrityViolation indicates cryptographic hash-chain or conservation verification failed.
 	ErrIntegrityViolation = errors.New("ledger: integrity verification failed")
+	// ErrScheduleExists indicates a schedule_id already exists under a different Idempotency-Key.
+	ErrScheduleExists = errors.New("ledger: scheduled entry already exists")
+	// ErrScheduleNotFound indicates the target schedule_id does not exist for the tenant.
+	ErrScheduleNotFound = errors.New("ledger: scheduled entry not found")
+	// ErrScheduleNotPending indicates a scheduled entry was already posted, failed, or canceled.
+	ErrScheduleNotPending = errors.New("ledger: scheduled entry is no longer pending")
 )

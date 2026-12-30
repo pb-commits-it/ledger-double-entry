@@ -75,7 +75,7 @@ func NewHandlerWithOptions(eng ledger.Engine, opts Options) http.Handler {
 		}
 		entry, err := eng.PostTransfer(r.Context(), ledger.PostCommand{
 			TenantID: req.TenantID, IdempotencyKey: idemKey, Currency: req.Currency,
-			Legs: req.Legs, MetadataJSON: req.Metadata,
+			Legs: req.Legs, MetadataJSON: req.Metadata, EffectiveAt: req.EffectiveAt,
 		})
 		if err != nil {
 			writeDomainError(w, err)
@@ -218,6 +218,135 @@ func NewHandlerWithOptions(eng ledger.Engine, opts Options) http.Handler {
 			w.Header().Set("X-Idempotent-Replay", "false")
 		}
 		writeJSON(w, status, conv)
+	})
+
+	mux.HandleFunc("POST /v1/batches", func(w http.ResponseWriter, r *http.Request) {
+		batchEng, ok := eng.(ledger.BatchEngine)
+		if !ok {
+			writeDomainError(w, ledger.ErrNotImplemented)
+			return
+		}
+		var req batchReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		idemKey, ok := resolveIdempotencyKey(w, r, req.IdempotencyKey)
+		if !ok {
+			return
+		}
+		specs := make([]ledger.BatchEntrySpec, len(req.Entries))
+		for i, e := range req.Entries {
+			specs[i] = ledger.BatchEntrySpec{
+				Currency:     e.Currency,
+				Legs:         e.Legs,
+				MetadataJSON: e.Metadata,
+				EffectiveAt:  e.EffectiveAt,
+			}
+		}
+		res, err := batchEng.PostBatch(r.Context(), ledger.BatchCommand{
+			TenantID:       req.TenantID,
+			IdempotencyKey: idemKey,
+			Entries:        specs,
+		})
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		status := http.StatusCreated
+		if res.Replayed {
+			status = http.StatusOK
+			w.Header().Set("X-Idempotent-Replay", "true")
+		} else {
+			w.Header().Set("X-Idempotent-Replay", "false")
+		}
+		writeJSON(w, status, res)
+	})
+
+	mux.HandleFunc("POST /v1/scheduled", func(w http.ResponseWriter, r *http.Request) {
+		schedEng, ok := eng.(ledger.ScheduleEngine)
+		if !ok {
+			writeDomainError(w, ledger.ErrNotImplemented)
+			return
+		}
+		var req scheduleReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		idemKey, ok := resolveIdempotencyKey(w, r, req.IdempotencyKey)
+		if !ok {
+			return
+		}
+		res, err := schedEng.ScheduleEntry(r.Context(), ledger.ScheduledEntryCommand{
+			TenantID:       req.TenantID,
+			ScheduleID:     req.ScheduleID,
+			IdempotencyKey: idemKey,
+			Currency:       req.Currency,
+			Legs:           req.Legs,
+			EffectiveAt:    req.EffectiveAt,
+			MetadataJSON:   req.Metadata,
+		})
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		status := http.StatusCreated
+		if res.Replayed {
+			status = http.StatusOK
+			w.Header().Set("X-Idempotent-Replay", "true")
+		} else {
+			w.Header().Set("X-Idempotent-Replay", "false")
+		}
+		writeJSON(w, status, res)
+	})
+
+	mux.HandleFunc("POST /v1/scheduled/materialize", func(w http.ResponseWriter, r *http.Request) {
+		schedEng, ok := eng.(ledger.ScheduleEngine)
+		if !ok {
+			writeDomainError(w, ledger.ErrNotImplemented)
+			return
+		}
+		var req materializeReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		tID, err := ledger.ValidateIdentifier(req.TenantID, "tenant_id")
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		res, err := schedEng.MaterializeScheduledEntries(r.Context(), tID, time.Now().UTC(), req.Limit)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /v1/scheduled/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		schedEng, ok := eng.(ledger.ScheduleEngine)
+		if !ok {
+			writeDomainError(w, ledger.ErrNotImplemented)
+			return
+		}
+		var req cancelScheduleReq
+		if !decodeStrictJSON(w, r, &req) {
+			return
+		}
+		idemKey, ok := resolveIdempotencyKey(w, r, req.IdempotencyKey)
+		if !ok {
+			return
+		}
+		res, err := schedEng.CancelScheduledEntry(r.Context(), req.TenantID, r.PathValue("id"), idemKey)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if res.Replayed {
+			w.Header().Set("X-Idempotent-Replay", "true")
+		} else {
+			w.Header().Set("X-Idempotent-Replay", "false")
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	mux.HandleFunc("GET /v1/audit/verify", func(w http.ResponseWriter, r *http.Request) {

@@ -84,6 +84,22 @@ func (t *simTx) Query(ctx context.Context, sqlStr string, args ...any) (pgx.Rows
 		}
 		return t.trackRows(out)
 
+	case strings.Contains(norm, "from journal_entry_effective_dates where tenant_id = $1"):
+		tID := args[0].(string)
+		list := append([]effectiveDateRec(nil), t.working.effectiveDates[tID]...)
+		slices.SortFunc(list, func(a, b effectiveDateRec) int { return cmp.Compare(a.entrySeq, b.entrySeq) })
+		out := make([][]any, len(list))
+		for i, r := range list {
+			out[i] = []any{r.entrySeq, r.effectiveNs}
+		}
+		return t.trackRows(out)
+
+	case strings.Contains(norm, "from scheduled_entries where status = $1 and tenant_id = $2 and effective_ns <= $3"):
+		return t.queryDueScheduled(args[0].(string), args[1].(string), args[2].(int64), args[3].(int))
+
+	case strings.Contains(norm, "from scheduled_entries where status = $1 and effective_ns <= $2"):
+		return t.queryDueScheduled(args[0].(string), "", args[1].(int64), args[2].(int))
+
 	case strings.Contains(norm, "from holds where tenant_id = $1 and status = $2"):
 		tID, st := args[0].(string), args[1].(string)
 		var out [][]any
@@ -134,6 +150,29 @@ func (t *simTx) queryExpiringHolds(status, filterTenant string, asOfNs int64, li
 	out := make([][]any, len(matches))
 	for i, m := range matches {
 		out[i] = []any{m.tenantID, m.holdID}
+	}
+	return t.trackRows(out)
+}
+
+func (t *simTx) queryDueScheduled(status, filterTenant string, asOfNs int64, limit int) (pgx.Rows, error) {
+	var matches []scheduledRec
+	for _, sr := range t.working.scheduled {
+		if sr.status == status && sr.effectiveNs <= asOfNs && (filterTenant == "" || sr.tenantID == filterTenant) {
+			matches = append(matches, sr)
+		}
+	}
+	slices.SortFunc(matches, func(a, b scheduledRec) int {
+		if c := cmp.Compare(a.effectiveNs, b.effectiveNs); c != 0 {
+			return c
+		}
+		return cmp.Or(cmp.Compare(a.tenantID, b.tenantID), cmp.Compare(a.scheduleID, b.scheduleID))
+	})
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+	out := make([][]any, len(matches))
+	for i, m := range matches {
+		out[i] = []any{m.tenantID, m.scheduleID, m.legsJSON}
 	}
 	return t.trackRows(out)
 }
@@ -216,6 +255,32 @@ func (t *simTx) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Ro
 			return &simRow{err: pgx.ErrNoRows}
 		}
 		return &simRow{vals: []any{rec.currency, rec.normalSide, rec.enforceNonNeg, rec.postedDebits, rec.postedCredits, rec.pendingDebits, rec.pendingCredits}}
+
+	case strings.Contains(norm, "from tenant_schema_watermarks where tenant_id = $1"):
+		wm, ok := t.working.schemaWatermarks[args[0].(string)]
+		if !ok {
+			return &simRow{err: pgx.ErrNoRows}
+		}
+		return &simRow{vals: []any{wm}}
+
+	case strings.Contains(norm, "from scheduled_entries where tenant_id = $1 and schedule_id = $2"):
+		if strings.Contains(norm, "for update") && t.pool.opts.EnforceByteLockOrder {
+			if t.lockStage > 2 {
+				return &simRow{err: pgDeadlockDetected("scheduled_entries FOR UPDATE must occur at lock stage <= 2")}
+			}
+			t.lockStage = 2
+		}
+		sr, ok := t.working.scheduled[key2(args[0].(string), args[1].(string))]
+		if !ok {
+			return &simRow{err: pgx.ErrNoRows}
+		}
+		if strings.Contains(norm, "select currency, legs_json, metadata_json, effective_ns, status") {
+			return &simRow{vals: []any{sr.currency, sr.legsJSON, sr.metadataJSON, sr.effectiveNs, sr.status}}
+		}
+		return &simRow{vals: []any{
+			sr.idemKey, sr.currency, sr.legsJSON, sr.metadataJSON, sr.effectiveNs, sr.status,
+			sr.postedEntryID, sr.postedEntrySeq, sr.failureReason, sr.createdNs, sr.updatedNs,
+		}}
 
 	case strings.Contains(norm, "from holds where tenant_id = $1 and hold_id = $2"):
 		if strings.Contains(norm, "for update") && t.pool.opts.EnforceByteLockOrder {

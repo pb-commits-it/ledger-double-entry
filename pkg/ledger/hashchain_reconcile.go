@@ -189,7 +189,35 @@ func (a *ChainAuditor) FeedFXConversion(row FXConversionRow) error {
 	return nil
 }
 
+func (a *ChainAuditor) FeedEffectiveDate(entrySeq uint64, effectiveNs int64) error {
+	wantNs, ok := a.parsedEffDates[entrySeq]
+	if !ok {
+		return a.fail(entrySeq, fmt.Sprintf("effective date row at seq %d has no matching hash-committed _effective_at metadata", entrySeq))
+	}
+	if a.matchedEffDates[entrySeq] {
+		return a.fail(entrySeq, fmt.Sprintf("duplicate journal_entry_effective_dates row at seq %d", entrySeq))
+	}
+	if effectiveNs != wantNs {
+		return a.fail(entrySeq, fmt.Sprintf("effective date mismatch at seq %d: row=%d metadata=%d", entrySeq, effectiveNs, wantNs))
+	}
+	a.matchedEffDates[entrySeq] = true
+	return nil
+}
+
 func (a *ChainAuditor) Finalize() (AuditReceipt, error) {
+	if len(a.requiredEffDates) > 0 {
+		effSeqs := make([]uint64, 0, len(a.requiredEffDates))
+		for seq := range a.requiredEffDates {
+			effSeqs = append(effSeqs, seq)
+		}
+		slices.Sort(effSeqs)
+		for _, seq := range effSeqs {
+			if !a.matchedEffDates[seq] {
+				err := a.fail(seq, fmt.Sprintf("missing journal_entry_effective_dates row for effective-dated entry at seq %d", seq))
+				return a.Receipt(), err
+			}
+		}
+	}
 	if len(a.fxEntries) > 0 {
 		fxSeqs := make([]uint64, 0, len(a.fxEntries))
 		for seq := range a.fxEntries {
