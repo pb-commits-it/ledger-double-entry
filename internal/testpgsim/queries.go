@@ -64,7 +64,56 @@ func (t *simTx) Query(ctx context.Context, sqlStr string, args ...any) (pgx.Rows
 		return t.queryExpiringHolds(status, "", asOfNs, limit)
 
 	case strings.Contains(norm, "from journal_entries e left join ledger_postings p"):
+		if strings.Contains(norm, "where e.tenant_id = $1 and e.seq = $2") {
+			return t.querySingleJoinedEntry(args[0].(string), args[1].(int64))
+		}
 		return t.queryJoinedEntries(args[0].(string))
+
+	case strings.HasPrefix(norm, "select seq, prev_hash, entry_hash from journal_entries where tenant_id = $1 and seq <= $2"):
+		tID, upTo := args[0].(string), args[1].(int64)
+		entries := append([]journalRec(nil), t.working.entries[tID]...)
+		slices.SortFunc(entries, func(a, b journalRec) int { return cmp.Compare(a.seq, b.seq) })
+		var out [][]any
+		for _, e := range entries {
+			if e.seq <= upTo {
+				out = append(out, []any{e.seq, e.prevHash, e.entryHash})
+			}
+		}
+		return t.trackRows(out)
+
+	case strings.Contains(norm, "from ledger_postings p inner join journal_entries e"):
+		tID, asOfNs := args[0].(string), args[1].(int64)
+		effMap := make(map[int64]int64, len(t.working.effectiveDates[tID]))
+		for _, d := range t.working.effectiveDates[tID] {
+			effMap[d.entrySeq] = d.effectiveNs
+		}
+		included := make(map[int64]bool, len(t.working.entries[tID]))
+		for _, e := range t.working.entries[tID] {
+			ts := e.committedNs
+			if effNs, ok := effMap[e.seq]; ok {
+				ts = effNs
+			}
+			if ts <= asOfNs {
+				included[e.seq] = true
+			}
+		}
+		var out [][]any
+		for _, p := range t.working.postings[tID] {
+			if included[p.entrySeq] {
+				out = append(out, []any{p.accountID, p.direction, p.amountMinor})
+			}
+		}
+		return t.trackRows(out)
+
+	case strings.HasPrefix(norm, "select account_id, direction, amount_minor from ledger_postings where tenant_id = $1 and entry_seq <= $2"):
+		tID, cutSeq := args[0].(string), args[1].(int64)
+		var out [][]any
+		for _, p := range t.working.postings[tID] {
+			if p.entrySeq <= cutSeq {
+				out = append(out, []any{p.accountID, p.direction, p.amountMinor})
+			}
+		}
+		return t.trackRows(out)
 
 	case strings.Contains(norm, "from fx_conversions where tenant_id = $1"):
 		tID := args[0].(string)
@@ -177,6 +226,35 @@ func (t *simTx) queryDueScheduled(status, filterTenant string, asOfNs int64, lim
 	return t.trackRows(out)
 }
 
+func (t *simTx) querySingleJoinedEntry(tID string, seq int64) (pgx.Rows, error) {
+	var target *journalRec
+	for i := range t.working.entries[tID] {
+		if t.working.entries[tID][i].seq == seq {
+			e := t.working.entries[tID][i]
+			target = &e
+			break
+		}
+	}
+	if target == nil {
+		return t.trackRows(nil)
+	}
+	var legs []postingRec
+	for _, p := range t.working.postings[tID] {
+		if p.entrySeq == seq {
+			legs = append(legs, p)
+		}
+	}
+	slices.SortFunc(legs, func(a, b postingRec) int { return cmp.Compare(a.legIndex, b.legIndex) })
+	if len(legs) == 0 {
+		return t.trackRows([][]any{{target.seq, target.entryID, target.entryType, target.idemKey, target.holdID, target.currency, target.metadataJSON, target.committedNs, target.prevHash, target.entryHash, nil, nil, nil}})
+	}
+	out := make([][]any, len(legs))
+	for i, p := range legs {
+		out[i] = []any{target.seq, target.entryID, target.entryType, target.idemKey, target.holdID, target.currency, target.metadataJSON, target.committedNs, target.prevHash, target.entryHash, p.accountID, p.direction, p.amountMinor}
+	}
+	return t.trackRows(out)
+}
+
 func (t *simTx) queryJoinedEntries(tID string) (pgx.Rows, error) {
 	entries := append([]journalRec(nil), t.working.entries[tID]...)
 	slices.SortFunc(entries, func(a, b journalRec) int { return cmp.Compare(a.seq, b.seq) })
@@ -211,6 +289,55 @@ func (t *simTx) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Ro
 	}
 	norm := normalizeSQL(sqlStr)
 	switch {
+	case strings.HasPrefix(norm, "select committed_ns from journal_entries where tenant_id = $1 and seq = $2"):
+		tID, seq := args[0].(string), args[1].(int64)
+		for _, e := range t.working.entries[tID] {
+			if e.seq == seq {
+				return &simRow{vals: []any{e.committedNs}}
+			}
+		}
+		return &simRow{err: pgx.ErrNoRows}
+
+	case strings.HasPrefix(norm, "select entry_hash from journal_entries where tenant_id = $1 and seq = $2"):
+		tID, seq := args[0].(string), args[1].(int64)
+		for _, e := range t.working.entries[tID] {
+			if e.seq == seq {
+				return &simRow{vals: []any{e.entryHash}}
+			}
+		}
+		return &simRow{err: pgx.ErrNoRows}
+
+	case strings.HasPrefix(norm, "select coalesce(min(seq) - 1, $3) from journal_entries where tenant_id = $1 and committed_ns > $2"):
+		tID, asOfNs, fallback := args[0].(string), args[1].(int64), args[2].(int64)
+		var minSeq int64
+		for _, e := range t.working.entries[tID] {
+			if e.committedNs > asOfNs && (minSeq == 0 || e.seq < minSeq) {
+				minSeq = e.seq
+			}
+		}
+		if minSeq == 0 {
+			return &simRow{vals: []any{fallback}}
+		}
+		return &simRow{vals: []any{minSeq - 1}}
+
+	case strings.HasPrefix(norm, "select count(*) from journal_entries e left join journal_entry_effective_dates d"):
+		tID, asOfNs := args[0].(string), args[1].(int64)
+		effMap := make(map[int64]int64, len(t.working.effectiveDates[tID]))
+		for _, d := range t.working.effectiveDates[tID] {
+			effMap[d.entrySeq] = d.effectiveNs
+		}
+		var cnt int64
+		for _, e := range t.working.entries[tID] {
+			ts := e.committedNs
+			if effNs, ok := effMap[e.seq]; ok {
+				ts = effNs
+			}
+			if ts <= asOfNs {
+				cnt++
+			}
+		}
+		return &simRow{vals: []any{cnt}}
+
 	case strings.Contains(norm, "select coalesce(min(p.entry_seq), 0)"):
 		tID := args[0].(string)
 		known := make(map[int64]bool, len(t.working.entries[tID]))

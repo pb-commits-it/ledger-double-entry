@@ -43,4 +43,6 @@ var (
 	ErrScheduleNotFound = errors.New("ledger: scheduled entry not found")
 	// ErrScheduleNotPending indicates a scheduled entry was already posted, failed, or canceled.
 	ErrScheduleNotPending = errors.New("ledger: scheduled entry is no longer pending")
+	// ErrSequenceOutOfRange indicates a requested journal sequence number does not exist for the tenant.
+	ErrSequenceOutOfRange = errors.New("ledger: journal sequence number out of range")
 )

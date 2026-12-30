@@ -138,6 +138,7 @@ type AuditReceipt struct {
 	ActiveHoldsChecked int                    `json:"active_holds_checked"`
 	HeadSeq            uint64                 `json:"head_seq"`
 	HeadHash           string                 `json:"head_hash"`
+	MerkleRoot         string                 `json:"merkle_root,omitempty"`
 	CorruptedSeq       uint64                 `json:"corrupted_seq,omitempty"`
 	ViolationReason    string                 `json:"violation_reason,omitempty"`
 	TrialBalances      []CurrencyTrialBalance `json:"trial_balances,omitempty"`

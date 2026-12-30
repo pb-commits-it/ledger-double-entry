@@ -3,6 +3,8 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
@@ -360,6 +362,102 @@ func NewHandlerWithOptions(eng ledger.Engine, opts Options) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, receipt)
+	})
+
+	mux.HandleFunc("GET /v1/audit/trial-balance", func(w http.ResponseWriter, r *http.Request) {
+		pitEng, ok := eng.(ledger.PointInTimeAuditEngine)
+		if !ok {
+			writeDomainError(w, ledger.ErrNotImplemented)
+			return
+		}
+		q := r.URL.Query()
+		tbQuery := ledger.TrialBalanceQuery{TenantID: resolveTenantQuery(r)}
+		if raw := strings.TrimSpace(q.Get("as_of_seq")); raw != "" {
+			v, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "bad_request", "invalid as_of_seq query parameter")
+				return
+			}
+			tbQuery.AsOfSeq = &v
+		}
+		if raw := strings.TrimSpace(q.Get("as_of_committed_at")); raw != "" {
+			ts, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "bad_request", "invalid as_of_committed_at RFC3339 timestamp")
+				return
+			}
+			tbQuery.AsOfCommittedAt = &ts
+		}
+		if raw := strings.TrimSpace(q.Get("as_of_effective_at")); raw != "" {
+			ts, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "bad_request", "invalid as_of_effective_at RFC3339 timestamp")
+				return
+			}
+			tbQuery.AsOfEffectiveAt = &ts
+		}
+		snap, err := pitEng.GetTrialBalanceAt(r.Context(), tbQuery)
+		if errors.Is(err, ledger.ErrIntegrityViolation) {
+			writeErr(w, http.StatusConflict, "integrity_violation", err.Error())
+			return
+		}
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+	})
+
+	mux.HandleFunc("GET /v1/audit/proof", func(w http.ResponseWriter, r *http.Request) {
+		pitEng, ok := eng.(ledger.PointInTimeAuditEngine)
+		if !ok {
+			writeDomainError(w, ledger.ErrNotImplemented)
+			return
+		}
+		q := r.URL.Query()
+		rawSeq := strings.TrimSpace(q.Get("seq"))
+		if rawSeq == "" {
+			writeErr(w, http.StatusBadRequest, "bad_request", "seq query parameter is required")
+			return
+		}
+		seq, err := strconv.ParseUint(rawSeq, 10, 64)
+		if err != nil || seq == 0 {
+			writeErr(w, http.StatusBadRequest, "bad_request", "invalid seq query parameter")
+			return
+		}
+		var upToSeq uint64
+		if raw := strings.TrimSpace(q.Get("up_to_seq")); raw != "" {
+			v, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil || v == 0 {
+				writeErr(w, http.StatusBadRequest, "bad_request", "invalid up_to_seq query parameter")
+				return
+			}
+			upToSeq = v
+		}
+		var anchorSeq uint64
+		if raw := strings.TrimSpace(q.Get("anchor_seq")); raw != "" {
+			v, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil || v == 0 {
+				writeErr(w, http.StatusBadRequest, "bad_request", "invalid anchor_seq query parameter")
+				return
+			}
+			anchorSeq = v
+		}
+		bundle, err := pitEng.ExportAuditProof(r.Context(), ledger.AuditProofRequest{
+			TenantID:  resolveTenantQuery(r),
+			Seq:       seq,
+			UpToSeq:   upToSeq,
+			AnchorSeq: anchorSeq,
+		})
+		if errors.Is(err, ledger.ErrIntegrityViolation) {
+			writeErr(w, http.StatusConflict, "integrity_violation", err.Error())
+			return
+		}
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, bundle)
 	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -61,6 +61,18 @@ func appendJournalEntryCorePG(
 	}
 	nextSeq := uint64(seqI64)
 	nowNs := time.Now().UTC().UnixNano()
+	if lastSeq > 0 {
+		var prevCommittedNs int64
+		if err := tx.QueryRow(ctx,
+			`SELECT committed_ns FROM journal_entries WHERE tenant_id = $1 AND seq = $2`,
+			tenantID, lastSeq,
+		).Scan(&prevCommittedNs); err != nil {
+			return ledger.JournalEntry{}, err
+		}
+		if nowNs < prevCommittedNs {
+			nowNs = prevCommittedNs
+		}
+	}
 	entryID := ledger.DeterministicID("jrn", tenantID, idemKey)
 
 	var prevArr [32]byte

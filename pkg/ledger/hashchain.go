@@ -101,6 +101,7 @@ type ChainAuditor struct {
 	parsedEffDates   map[uint64]int64
 	requiredEffDates map[uint64]bool
 	matchedEffDates  map[uint64]bool
+	merkleAcc        streamingMerkleAcc
 	corruptedSeq     uint64
 	violation        string
 }
@@ -152,6 +153,7 @@ func (a *ChainAuditor) Receipt() AuditReceipt {
 	for i, c := range currencies {
 		tbs[i] = *a.trialByCurr[c]
 	}
+	merkleRoot := a.merkleAcc.Root()
 	return AuditReceipt{
 		TenantID:           a.tenantID,
 		Verified:           a.violation == "",
@@ -160,6 +162,7 @@ func (a *ChainAuditor) Receipt() AuditReceipt {
 		ActiveHoldsChecked: a.holdsChecked,
 		HeadSeq:            a.headSeq,
 		HeadHash:           hex.EncodeToString(a.headHash[:]),
+		MerkleRoot:         hex.EncodeToString(merkleRoot[:]),
 		CorruptedSeq:       a.corruptedSeq,
 		ViolationReason:    a.violation,
 		TrialBalances:      tbs,
@@ -265,6 +268,7 @@ func (a *ChainAuditor) FeedEntry(
 		a.parsedEffDates[seq] = effNs
 	}
 
+	a.merkleAcc.AddEntryHash(expected)
 	a.prevHash = expected
 	a.entriesChecked++
 	a.expectedSeq++
