@@ -9,8 +9,10 @@ import (
 	"io"
 	"math/big"
 	"math/bits"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const AuditProofVersion = "v1"
@@ -335,8 +337,69 @@ func VerifyMerkleConsistencyProof(first, second uint64, firstRoot, secondRoot [3
 
 const maxStrictJSONDepth = 128
 
+var (
+	allowedAuditProofBundleKeys = map[string]struct{}{
+		"proof_version":       {},
+		"tenant_id":           {},
+		"up_to_seq":           {},
+		"head_hash":           {},
+		"merkle_root":         {},
+		"entry":               {},
+		"entry_committed_ns":  {},
+		"entry_metadata_json": {},
+		"inclusion_proof":     {},
+		"anchor_seq":          {},
+		"anchor_merkle_root":  {},
+		"consistency_proof":   {},
+	}
+	allowedAuditJournalEntryKeys = map[string]struct{}{
+		"entry_id":        {},
+		"tenant_id":       {},
+		"seq":             {},
+		"entry_type":      {},
+		"idempotency_key": {},
+		"hold_id":         {},
+		"currency":        {},
+		"legs":            {},
+		"metadata":        {},
+		"effective_at":    {},
+		"prev_hash":       {},
+		"entry_hash":      {},
+		"committed_at":    {},
+		"replayed":        {},
+	}
+	allowedAuditLegKeys = map[string]struct{}{
+		"account_id":   {},
+		"direction":    {},
+		"amount_minor": {},
+	}
+	allowedMerkleProofStepKeys = map[string]struct{}{
+		"sibling_hash": {},
+		"position":     {},
+	}
+)
+
+func canonicalFoldRune(r rune) rune {
+	minR := r
+	for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+		if next < minR {
+			minR = next
+		}
+	}
+	return minR
+}
+
+func canonicalFoldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		b.WriteRune(canonicalFoldRune(r))
+	}
+	return b.String()
+}
+
 // ValidateNoDuplicateJSONKeys verifies that raw is a single valid JSON value with no duplicate
-// object keys at any nesting depth, preventing first-wins vs last-wins parser discrepancies.
+// or case/Unicode-folded duplicate object keys at any nesting depth.
 func ValidateNoDuplicateJSONKeys(raw []byte) error {
 	_, err := decodeJSONStrictNoDupKeys(raw)
 	return err
@@ -368,6 +431,7 @@ func parseStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
 		switch d {
 		case '{':
 			obj := make(map[string]any)
+			folded := make(map[string]string)
 			for dec.More() {
 				kTok, err := dec.Token()
 				if err != nil {
@@ -380,11 +444,16 @@ func parseStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
 				if _, dup := obj[key]; dup {
 					return nil, fmt.Errorf("duplicate JSON object key %q", key)
 				}
+				fk := canonicalFoldKey(key)
+				if prevKey, foldDup := folded[fk]; foldDup {
+					return nil, fmt.Errorf("case-colliding JSON object keys %q and %q", prevKey, key)
+				}
 				v, err := parseStrictJSONValue(dec, depth+1)
 				if err != nil {
 					return nil, err
 				}
 				obj[key] = v
+				folded[fk] = key
 			}
 			endTok, err := dec.Token()
 			if err != nil {
@@ -419,6 +488,443 @@ func parseStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
 	default:
 		return nil, fmt.Errorf("unexpected JSON token type %T", tok)
 	}
+}
+
+func parseStrictRawObject(raw []byte, allowed map[string]struct{}, ctxName string) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid %s JSON: %v", ErrIntegrityViolation, ctxName, err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, fmt.Errorf("%w: %s must be a JSON object", ErrIntegrityViolation, ctxName)
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid key in %s: %v", ErrIntegrityViolation, ctxName, err)
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: non-string key in %s", ErrIntegrityViolation, ctxName)
+		}
+		if _, allowedKey := allowed[key]; !allowedKey {
+			return nil, fmt.Errorf("%w: unexpected or non-canonical JSON key %q in %s", ErrIntegrityViolation, key, ctxName)
+		}
+		if _, dup := fields[key]; dup {
+			return nil, fmt.Errorf("%w: duplicate JSON key %q in %s", ErrIntegrityViolation, key, ctxName)
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, fmt.Errorf("%w: malformed value for %s.%s: %v", ErrIntegrityViolation, ctxName, key, err)
+		}
+		fields[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: unterminated %s JSON object: %v", ErrIntegrityViolation, ctxName, err)
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return nil, fmt.Errorf("%w: expected closing object delimiter for %s", ErrIntegrityViolation, ctxName)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%w: trailing JSON tokens in %s", ErrIntegrityViolation, ctxName)
+	}
+	return fields, nil
+}
+
+func parseStrictArrayElements(raw []byte, ctxName string) ([]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid %s JSON: %v", ErrIntegrityViolation, ctxName, err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '[' {
+		return nil, fmt.Errorf("%w: %s must be a JSON array", ErrIntegrityViolation, ctxName)
+	}
+	elems := make([]json.RawMessage, 0)
+	for dec.More() {
+		var elem json.RawMessage
+		if err := dec.Decode(&elem); err != nil {
+			return nil, fmt.Errorf("%w: malformed element in %s: %v", ErrIntegrityViolation, ctxName, err)
+		}
+		elems = append(elems, elem)
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: unterminated %s JSON array: %v", ErrIntegrityViolation, ctxName, err)
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+		return nil, fmt.Errorf("%w: expected closing array delimiter for %s", ErrIntegrityViolation, ctxName)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%w: trailing JSON tokens in %s", ErrIntegrityViolation, ctxName)
+	}
+	return elems, nil
+}
+
+func decodeExactString(raw json.RawMessage, fieldName string) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid string for %s: %v", ErrIntegrityViolation, fieldName, err)
+	}
+	s, ok := tok.(string)
+	if !ok {
+		return "", fmt.Errorf("%w: %s must be a JSON string", ErrIntegrityViolation, fieldName)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "", fmt.Errorf("%w: trailing JSON tokens in %s", ErrIntegrityViolation, fieldName)
+	}
+	return s, nil
+}
+
+func decodeExactBool(raw json.RawMessage, fieldName string) (bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return false, fmt.Errorf("%w: invalid boolean for %s: %v", ErrIntegrityViolation, fieldName, err)
+	}
+	b, ok := tok.(bool)
+	if !ok {
+		return false, fmt.Errorf("%w: %s must be a JSON boolean", ErrIntegrityViolation, fieldName)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false, fmt.Errorf("%w: trailing JSON tokens in %s", ErrIntegrityViolation, fieldName)
+	}
+	return b, nil
+}
+
+func decodeExactInt64(raw json.RawMessage, fieldName string) (int64, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid integer for %s: %v", ErrIntegrityViolation, fieldName, err)
+	}
+	num, ok := tok.(json.Number)
+	if !ok {
+		return 0, fmt.Errorf("%w: %s must be a JSON integer", ErrIntegrityViolation, fieldName)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return 0, fmt.Errorf("%w: trailing JSON tokens in %s", ErrIntegrityViolation, fieldName)
+	}
+	v, err := strconv.ParseInt(num.String(), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s must be a base-10 int64: %v", ErrIntegrityViolation, fieldName, err)
+	}
+	return v, nil
+}
+
+func decodeExactUint64(raw json.RawMessage, fieldName string) (uint64, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid unsigned integer for %s: %v", ErrIntegrityViolation, fieldName, err)
+	}
+	num, ok := tok.(json.Number)
+	if !ok {
+		return 0, fmt.Errorf("%w: %s must be a JSON unsigned integer", ErrIntegrityViolation, fieldName)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return 0, fmt.Errorf("%w: trailing JSON tokens in %s", ErrIntegrityViolation, fieldName)
+	}
+	v, err := strconv.ParseUint(num.String(), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s must be a base-10 uint64: %v", ErrIntegrityViolation, fieldName, err)
+	}
+	return v, nil
+}
+
+func decodeExactTime(raw json.RawMessage, fieldName string) (time.Time, error) {
+	s, err := decodeExactString(raw, fieldName)
+	if err != nil {
+		return time.Time{}, err
+	}
+	ts, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: %s must be an RFC3339 timestamp: %v", ErrIntegrityViolation, fieldName, err)
+	}
+	return ts, nil
+}
+
+func decodeExactSide(raw json.RawMessage, fieldName string) (Side, error) {
+	s, err := decodeExactString(raw, fieldName)
+	if err != nil {
+		return 0, err
+	}
+	switch s {
+	case "debit":
+		return Debit, nil
+	case "credit":
+		return Credit, nil
+	default:
+		return 0, fmt.Errorf("%w: %s must be exact \"debit\" or \"credit\", got %q", ErrIntegrityViolation, fieldName, s)
+	}
+}
+
+func decodeStrictLegs(raw json.RawMessage) ([]Leg, error) {
+	elems, err := parseStrictArrayElements(raw, "entry.legs")
+	if err != nil {
+		return nil, err
+	}
+	if elems == nil {
+		return nil, nil
+	}
+	legs := make([]Leg, len(elems))
+	for i, elem := range elems {
+		ctxName := fmt.Sprintf("entry.legs[%d]", i)
+		fields, err := parseStrictRawObject(elem, allowedAuditLegKeys, ctxName)
+		if err != nil {
+			return nil, err
+		}
+		var leg Leg
+		if v, ok := fields["account_id"]; ok {
+			if leg.AccountID, err = decodeExactString(v, ctxName+".account_id"); err != nil {
+				return nil, err
+			}
+		}
+		if v, ok := fields["direction"]; ok {
+			if leg.Direction, err = decodeExactSide(v, ctxName+".direction"); err != nil {
+				return nil, err
+			}
+		}
+		if v, ok := fields["amount_minor"]; ok {
+			if leg.AmountMinor, err = decodeExactInt64(v, ctxName+".amount_minor"); err != nil {
+				return nil, err
+			}
+		}
+		legs[i] = leg
+	}
+	return legs, nil
+}
+
+func decodeStrictProofSteps(raw json.RawMessage) ([]MerkleProofStep, error) {
+	elems, err := parseStrictArrayElements(raw, "inclusion_proof")
+	if err != nil {
+		return nil, err
+	}
+	if elems == nil {
+		return nil, nil
+	}
+	steps := make([]MerkleProofStep, len(elems))
+	for i, elem := range elems {
+		ctxName := fmt.Sprintf("inclusion_proof[%d]", i)
+		fields, err := parseStrictRawObject(elem, allowedMerkleProofStepKeys, ctxName)
+		if err != nil {
+			return nil, err
+		}
+		var step MerkleProofStep
+		if v, ok := fields["sibling_hash"]; ok {
+			if step.SiblingHash, err = decodeExactString(v, ctxName+".sibling_hash"); err != nil {
+				return nil, err
+			}
+		}
+		if v, ok := fields["position"]; ok {
+			if step.Position, err = decodeExactString(v, ctxName+".position"); err != nil {
+				return nil, err
+			}
+		}
+		steps[i] = step
+	}
+	return steps, nil
+}
+
+func decodeStrictStringSlice(raw json.RawMessage, ctxName string) ([]string, error) {
+	elems, err := parseStrictArrayElements(raw, ctxName)
+	if err != nil {
+		return nil, err
+	}
+	if elems == nil {
+		return nil, nil
+	}
+	out := make([]string, len(elems))
+	for i, elem := range elems {
+		s, err := decodeExactString(elem, fmt.Sprintf("%s[%d]", ctxName, i))
+		if err != nil {
+			return nil, err
+		}
+		out[i] = s
+	}
+	return out, nil
+}
+
+func decodeStrictJournalEntry(raw json.RawMessage) (JournalEntry, error) {
+	fields, err := parseStrictRawObject(raw, allowedAuditJournalEntryKeys, "entry")
+	if err != nil {
+		return JournalEntry{}, err
+	}
+	var entry JournalEntry
+	if v, ok := fields["entry_id"]; ok {
+		if entry.EntryID, err = decodeExactString(v, "entry.entry_id"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["tenant_id"]; ok {
+		if entry.TenantID, err = decodeExactString(v, "entry.tenant_id"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["seq"]; ok {
+		if entry.Seq, err = decodeExactUint64(v, "entry.seq"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["entry_type"]; ok {
+		if entry.EntryType, err = decodeExactString(v, "entry.entry_type"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["idempotency_key"]; ok {
+		if entry.IdempotencyKey, err = decodeExactString(v, "entry.idempotency_key"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["hold_id"]; ok {
+		if entry.HoldID, err = decodeExactString(v, "entry.hold_id"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["currency"]; ok {
+		if entry.Currency, err = decodeExactString(v, "entry.currency"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["legs"]; ok {
+		if entry.Legs, err = decodeStrictLegs(v); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["metadata"]; ok {
+		if _, err := decodeJSONStrictNoDupKeys(v); err != nil {
+			return JournalEntry{}, fmt.Errorf("%w: invalid entry.metadata: %v", ErrIntegrityViolation, err)
+		}
+		trimmed := bytes.TrimSpace(v)
+		entry.MetadataJSON = append(json.RawMessage(nil), trimmed...)
+	}
+	if v, ok := fields["effective_at"]; ok {
+		if !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			ts, err := decodeExactTime(v, "entry.effective_at")
+			if err != nil {
+				return JournalEntry{}, err
+			}
+			entry.EffectiveAt = &ts
+		}
+	}
+	if v, ok := fields["prev_hash"]; ok {
+		if entry.PrevHash, err = decodeExactString(v, "entry.prev_hash"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["entry_hash"]; ok {
+		if entry.EntryHash, err = decodeExactString(v, "entry.entry_hash"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["committed_at"]; ok {
+		if entry.CommittedAt, err = decodeExactTime(v, "entry.committed_at"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	if v, ok := fields["replayed"]; ok {
+		if entry.Replayed, err = decodeExactBool(v, "entry.replayed"); err != nil {
+			return JournalEntry{}, err
+		}
+	}
+	return entry, nil
+}
+
+// UnmarshalAuditProofBundleStrict decodes an AuditProofBundle from JSON using exact,
+// byte-for-byte case-sensitive field allowlists at every structured level, rejecting unknown,
+// case-variant, Unicode-folded, and duplicate keys as well as trailing tokens.
+func UnmarshalAuditProofBundleStrict(raw []byte) (AuditProofBundle, error) {
+	fields, err := parseStrictRawObject(raw, allowedAuditProofBundleKeys, "bundle")
+	if err != nil {
+		return AuditProofBundle{}, err
+	}
+	var bundle AuditProofBundle
+	if v, ok := fields["proof_version"]; ok {
+		if bundle.ProofVersion, err = decodeExactString(v, "proof_version"); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	if v, ok := fields["tenant_id"]; ok {
+		if bundle.TenantID, err = decodeExactString(v, "tenant_id"); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	if v, ok := fields["up_to_seq"]; ok {
+		if bundle.UpToSeq, err = decodeExactUint64(v, "up_to_seq"); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	if v, ok := fields["head_hash"]; ok {
+		if bundle.HeadHash, err = decodeExactString(v, "head_hash"); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	if v, ok := fields["merkle_root"]; ok {
+		if bundle.MerkleRoot, err = decodeExactString(v, "merkle_root"); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	entryRaw, hasEntry := fields["entry"]
+	if !hasEntry {
+		return AuditProofBundle{}, fmt.Errorf("%w: missing required entry object", ErrIntegrityViolation)
+	}
+	if bundle.Entry, err = decodeStrictJournalEntry(entryRaw); err != nil {
+		return AuditProofBundle{}, err
+	}
+	if v, ok := fields["entry_committed_ns"]; ok {
+		if bundle.EntryCommittedNs, err = decodeExactInt64(v, "entry_committed_ns"); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	if v, ok := fields["entry_metadata_json"]; ok {
+		if bundle.EntryMetadataJSON, err = decodeExactString(v, "entry_metadata_json"); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	if v, ok := fields["inclusion_proof"]; ok {
+		if bundle.InclusionProof, err = decodeStrictProofSteps(v); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	if v, ok := fields["anchor_seq"]; ok {
+		if bundle.AnchorSeq, err = decodeExactUint64(v, "anchor_seq"); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	if v, ok := fields["anchor_merkle_root"]; ok {
+		if bundle.AnchorMerkleRoot, err = decodeExactString(v, "anchor_merkle_root"); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	if v, ok := fields["consistency_proof"]; ok {
+		if bundle.ConsistencyProof, err = decodeStrictStringSlice(v, "consistency_proof"); err != nil {
+			return AuditProofBundle{}, err
+		}
+	}
+	return bundle, nil
+}
+
+// UnmarshalJSON enforces exact, case-sensitive field allowlists and duplicate-key rejection
+// whenever an AuditProofBundle is decoded via encoding/json.
+func (b *AuditProofBundle) UnmarshalJSON(raw []byte) error {
+	decoded, err := UnmarshalAuditProofBundleStrict(raw)
+	if err != nil {
+		return err
+	}
+	*b = decoded
+	return nil
 }
 
 func jsonValuesEqual(a, b any) bool {

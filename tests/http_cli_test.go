@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -361,6 +362,145 @@ func TestHTTPAndCLISuite(t *testing.T) {
 	}
 	if rc, outStr, _ := runCTL(dupMetaBytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 1 || !strings.Contains(outStr, `"status":"INVALID"`) {
 		t.Fatalf("expected exit 1 INVALID on duplicate _effective_at metadata key, got rc=%d out=%s", rc, outStr)
+	}
+
+	// Case-variant, Unicode-folded, and unknown shadow keys MUST exit 1 INVALID (never ANCHORED).
+	p4CompactBytes, err := json.Marshal(p4)
+	if err != nil {
+		t.Fatalf("marshal compact p4: %v", err)
+	}
+	if rc, outStr, errStr := runCTL(p4CompactBytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 0 || !strings.Contains(outStr, `"status":"ANCHORED"`) {
+		t.Fatalf("expected compact genuine p4 ANCHORED exit 0, got rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+	p4Compact := string(p4CompactBytes)
+	p4CommittedStr := p4.Entry.CommittedAt.Format(time.RFC3339Nano)
+	p4EffectiveStr := p4.Entry.EffectiveAt.Format(time.RFC3339Nano)
+	p4LegsBytes, _ := json.Marshal(p4.Entry.Legs)
+	p4LegsStr := string(p4LegsBytes)
+	p4MetaBytes, _ := json.Marshal(p4.Entry.MetadataJSON)
+	p4MetaStr := string(p4MetaBytes)
+	forgedLegsStr := `[{"account_id":"acct_alice","direction":"debit","amount_minor":999999},{"account_id":"acct_bob","direction":"credit","amount_minor":999999}]`
+	forgedMetaStr := `{"_effective_at":"1999-12-31T00:00:00Z","memo":"forged"}`
+
+	replaceOnce := func(src, oldSub, newSub string) string {
+		t.Helper()
+		if !strings.Contains(src, oldSub) {
+			t.Fatalf("proof4 fixture missing substring %q", oldSub)
+		}
+		return strings.Replace(src, oldSub, newSub, 1)
+	}
+
+	cliShadowVariants := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name: "Committed_At",
+			payload: replaceOnce(p4Compact,
+				fmt.Sprintf(`"committed_at":%q`, p4CommittedStr),
+				fmt.Sprintf(`"committed_at":"2031-01-01T00:00:00Z","Committed_At":%q`, p4CommittedStr),
+			),
+		},
+		{
+			name: "Effective_At",
+			payload: replaceOnce(p4Compact,
+				fmt.Sprintf(`"effective_at":%q`, p4EffectiveStr),
+				fmt.Sprintf(`"effective_at":"1999-12-31T00:00:00Z","Effective_At":%q`, p4EffectiveStr),
+			),
+		},
+		{
+			name: "Legs",
+			payload: replaceOnce(p4Compact,
+				`"legs":`+p4LegsStr,
+				`"legs":`+forgedLegsStr+`,"Legs":`+p4LegsStr,
+			),
+		},
+		{
+			name: "unicode_long_s_legs",
+			payload: replaceOnce(p4Compact,
+				`"legs":`+p4LegsStr,
+				`"legs":`+forgedLegsStr+`,"legſ":`+p4LegsStr,
+			),
+		},
+		{
+			name: "escaped_unicode_long_s_legs",
+			payload: replaceOnce(p4Compact,
+				`"legs":`+p4LegsStr,
+				`"legs":`+forgedLegsStr+`,"leg\u017f":`+p4LegsStr,
+			),
+		},
+		{
+			name: "Metadata",
+			payload: replaceOnce(p4Compact,
+				`"metadata":`+p4MetaStr,
+				`"metadata":`+forgedMetaStr+`,"Metadata":`+p4MetaStr,
+			),
+		},
+		{
+			name: "all_four_display_fields_shadowed",
+			payload: func() string {
+				s := replaceOnce(p4Compact,
+					fmt.Sprintf(`"committed_at":%q`, p4CommittedStr),
+					fmt.Sprintf(`"committed_at":"2031-01-01T00:00:00Z","Committed_At":%q`, p4CommittedStr),
+				)
+				s = replaceOnce(s,
+					fmt.Sprintf(`"effective_at":%q`, p4EffectiveStr),
+					fmt.Sprintf(`"effective_at":"1999-12-31T00:00:00Z","Effective_At":%q`, p4EffectiveStr),
+				)
+				s = replaceOnce(s,
+					`"legs":`+p4LegsStr,
+					`"legs":`+forgedLegsStr+`,"legſ":`+p4LegsStr,
+				)
+				return replaceOnce(s,
+					`"metadata":`+p4MetaStr,
+					`"metadata":`+forgedMetaStr+`,"Metadata":`+p4MetaStr,
+				)
+			}(),
+		},
+		{
+			name: "Root_Hash_unknown_top_level",
+			payload: replaceOnce(p4Compact,
+				`"proof_version":"v1"`,
+				`"proof_version":"v1","Root_Hash":"`+cliReceipt.MerkleRoot+`"`,
+			),
+		},
+		{
+			name: "Merkle_Root_shadow",
+			payload: replaceOnce(p4Compact,
+				fmt.Sprintf(`"merkle_root":%q`, cliReceipt.MerkleRoot),
+				fmt.Sprintf(`"merkle_root":"%s","Merkle_Root":%q`, strings.Repeat("0", 64), cliReceipt.MerkleRoot),
+			),
+		},
+		{
+			name: "Amount_Minor_leg_shadow",
+			payload: replaceOnce(p4Compact,
+				`"amount_minor":100`,
+				`"amount_minor":999999,"Amount_Minor":100`,
+			),
+		},
+		{
+			name: "Sibling_Hash_proof_step_shadow",
+			payload: replaceOnce(p4Compact,
+				fmt.Sprintf(`"sibling_hash":%q`, p4.InclusionProof[0].SiblingHash),
+				fmt.Sprintf(`"sibling_hash":"%s","Sibling_Hash":%q`, strings.Repeat("a", 64), p4.InclusionProof[0].SiblingHash),
+			),
+		},
+		{
+			name: "folded_effective_at_inside_metadata",
+			payload: replaceOnce(p4Compact,
+				`"metadata":`+p4MetaStr,
+				fmt.Sprintf(`"metadata":{"_effective_at":"1999-12-31T00:00:00Z","_Effective_At":%q}`, p4EffectiveStr),
+			),
+		},
+		{
+			name:    "trailing_json_tokens",
+			payload: p4Compact + ` {"extra":1}`,
+		},
+	}
+	for _, sv := range cliShadowVariants {
+		if rc, outStr, _ := runCTL([]byte(sv.payload), "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 1 || !strings.Contains(outStr, `"status":"INVALID"`) || strings.Contains(outStr, `"status":"ANCHORED"`) {
+			t.Fatalf("shadow-key variant %s MUST exit 1 INVALID, got rc=%d out=%s", sv.name, rc, outStr)
+		}
 	}
 
 	// CLI outbox read (json & table) + outbox ack + trial-balance --as-of-seq --format table + version.

@@ -489,11 +489,207 @@ func TestVerifyAuditProofTimestampBindingAndDuplicateJSONKeys(t *testing.T) {
 	}
 	for _, dupJSON := range []string{
 		`{"a":1,"a":2}`,
+		`{"a":1,"A":2}`,
+		`{"legs":1,"legſ":2}`,
+		`{"_effective_at":"1999-12-31T00:00:00Z","_Effective_At":"2026-06-30T12:00:00Z"}`,
 		`{"outer":{"x":1,"x":1}}`,
+		`{"outer":{"steps":1,"ſtepſ":2}}`,
 		`{"arr":[{"k":"v1","k":"v2"}]}`,
 	} {
 		if err := ValidateNoDuplicateJSONKeys([]byte(dupJSON)); err == nil {
-			t.Fatalf("ValidateNoDuplicateJSONKeys accepted duplicate-key JSON %s", dupJSON)
+			t.Fatalf("ValidateNoDuplicateJSONKeys accepted duplicate/fold-colliding JSON %s", dupJSON)
+		}
+	}
+
+	// Case-folded and Unicode-folded duplicate keys inside entry.metadata MUST fail closed.
+	for _, metaCase := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "folded_effective_at", raw: `{"_effective_at":"1999-12-31T00:00:00Z","_Effective_At":"2026-06-30T12:00:00Z","memo":"period_cutoff","qty":1000}`},
+		{name: "folded_user_key", raw: `{"_effective_at":"2026-06-30T12:00:00Z","memo":"forged","Memo":"period_cutoff","qty":1000}`},
+		{name: "unicode_long_s_key", raw: `{"_effective_at":"2026-06-30T12:00:00Z","memo":"period_cutoff","qty":1000,"steps":1,"ſtepſ":2}`},
+	} {
+		bad := effBundle
+		bad.Entry.MetadataJSON = json.RawMessage(metaCase.raw)
+		if err := VerifyAuditProof(bad); !errors.Is(err, ErrIntegrityViolation) {
+			t.Fatalf("VerifyAuditProof(%s) expected ErrIntegrityViolation, got %v", metaCase.name, err)
+		}
+	}
+
+	// Strict exact-key decoding accepts the genuine bundle (both direct API and json.Unmarshal)
+	// and rejects every case-variant, Unicode-folded, unknown, duplicate, or trailing-token payload.
+	decodedStrict, err := UnmarshalAuditProofBundleStrict(rawGenuine)
+	if err != nil {
+		t.Fatalf("UnmarshalAuditProofBundleStrict(genuine): %v", err)
+	}
+	if res, err := VerifyAuditProofAnchored(decodedStrict, AnchorVerifyOptions{ExpectRoot: rootHex}); err != nil || !res.Verified || res.Status != "ANCHORED" {
+		t.Fatalf("strictly decoded genuine bundle failed: res=%+v err=%v", res, err)
+	}
+	var decodedViaJSON AuditProofBundle
+	if err := json.Unmarshal(rawGenuine, &decodedViaJSON); err != nil {
+		t.Fatalf("json.Unmarshal(genuine): %v", err)
+	}
+
+	genuineStr := string(rawGenuine)
+	genuineCommittedVal := effBundle.Entry.CommittedAt.Format(time.RFC3339Nano)
+	genuineEffVal := effTime.Format(time.RFC3339Nano)
+	genuineLegsJSON, _ := json.Marshal(effBundle.Entry.Legs)
+	forgedLegsJSON := `[{"account_id":"acct_src","direction":"debit","amount_minor":999999},{"account_id":"acct_dst","direction":"credit","amount_minor":999999}]`
+	forgedMetaJSON := `{"_effective_at":"1999-12-31T00:00:00Z","memo":"forged"}`
+
+	mustReplace := func(src, oldStr, newStr string) string {
+		t.Helper()
+		if !strings.Contains(src, oldStr) {
+			t.Fatalf("test fixture missing substring %q", oldStr)
+		}
+		return strings.Replace(src, oldStr, newStr, 1)
+	}
+
+	compactRaw, err := json.Marshal(effBundle)
+	if err != nil {
+		t.Fatalf("json.Marshal(effBundle): %v", err)
+	}
+	compactStr := string(compactRaw)
+
+	shadowCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "shadow_Committed_At",
+			raw: mustReplace(compactStr,
+				fmt.Sprintf(`"committed_at":%q`, genuineCommittedVal),
+				fmt.Sprintf(`"committed_at":"2031-01-01T00:00:00Z","Committed_At":%q`, genuineCommittedVal),
+			),
+		},
+		{
+			name: "shadow_Effective_At",
+			raw: mustReplace(compactStr,
+				fmt.Sprintf(`"effective_at":%q`, genuineEffVal),
+				fmt.Sprintf(`"effective_at":"1999-12-31T00:00:00Z","Effective_At":%q`, genuineEffVal),
+			),
+		},
+		{
+			name: "shadow_Legs",
+			raw: mustReplace(compactStr,
+				`"legs":`+string(genuineLegsJSON),
+				`"legs":`+forgedLegsJSON+`,"Legs":`+string(genuineLegsJSON),
+			),
+		},
+		{
+			name: "shadow_unicode_long_s_legs",
+			raw: mustReplace(compactStr,
+				`"legs":`+string(genuineLegsJSON),
+				`"legs":`+forgedLegsJSON+`,"legſ":`+string(genuineLegsJSON),
+			),
+		},
+		{
+			name: "shadow_escaped_unicode_long_s_legs",
+			raw: mustReplace(compactStr,
+				`"legs":`+string(genuineLegsJSON),
+				`"legs":`+forgedLegsJSON+`,"leg\u017f":`+string(genuineLegsJSON),
+			),
+		},
+		{
+			name: "shadow_Metadata",
+			raw: mustReplace(compactStr,
+				`"metadata":`+string(effMeta),
+				`"metadata":`+forgedMetaJSON+`,"Metadata":`+string(effMeta),
+			),
+		},
+		{
+			name: "shadow_all_four_display_fields",
+			raw: func() string {
+				s := mustReplace(compactStr,
+					fmt.Sprintf(`"committed_at":%q`, genuineCommittedVal),
+					fmt.Sprintf(`"committed_at":"2031-01-01T00:00:00Z","Committed_At":%q`, genuineCommittedVal),
+				)
+				s = mustReplace(s,
+					fmt.Sprintf(`"effective_at":%q`, genuineEffVal),
+					fmt.Sprintf(`"effective_at":"1999-12-31T00:00:00Z","Effective_At":%q`, genuineEffVal),
+				)
+				s = mustReplace(s,
+					`"legs":`+string(genuineLegsJSON),
+					`"legs":`+forgedLegsJSON+`,"legſ":`+string(genuineLegsJSON),
+				)
+				return mustReplace(s,
+					`"metadata":`+string(effMeta),
+					`"metadata":`+forgedMetaJSON+`,"Metadata":`+string(effMeta),
+				)
+			}(),
+		},
+		{
+			name: "shadow_top_level_Merkle_Root",
+			raw: mustReplace(compactStr,
+				fmt.Sprintf(`"merkle_root":%q`, rootHex),
+				fmt.Sprintf(`"merkle_root":"%s","Merkle_Root":%q`, strings.Repeat("0", 64), rootHex),
+			),
+		},
+		{
+			name: "unknown_top_level_Root_Hash",
+			raw: mustReplace(compactStr,
+				`"proof_version":"v1"`,
+				`"proof_version":"v1","Root_Hash":"`+rootHex+`"`,
+			),
+		},
+		{
+			name: "shadow_leg_Amount_Minor",
+			raw: mustReplace(compactStr,
+				`"amount_minor":500`,
+				`"amount_minor":999999,"Amount_Minor":500`,
+			),
+		},
+		{
+			name: "shadow_leg_Direction",
+			raw: mustReplace(compactStr,
+				`"direction":"debit"`,
+				`"direction":"credit","Direction":"debit"`,
+			),
+		},
+		{
+			name: "shadow_proof_step_Sibling_Hash",
+			raw: mustReplace(compactStr,
+				fmt.Sprintf(`"sibling_hash":%q`, incEff[0].SiblingHash),
+				fmt.Sprintf(`"sibling_hash":"%s","Sibling_Hash":%q`, strings.Repeat("f", 64), incEff[0].SiblingHash),
+			),
+		},
+		{
+			name: "shadow_proof_step_unicode_position",
+			raw: mustReplace(compactStr,
+				fmt.Sprintf(`"position":%q`, incEff[0].Position),
+				fmt.Sprintf(`"position":"wrong","poſition":%q`, incEff[0].Position),
+			),
+		},
+		{
+			name: "non_canonical_only_Effective_At",
+			raw: mustReplace(compactStr,
+				fmt.Sprintf(`"effective_at":%q`, genuineEffVal),
+				fmt.Sprintf(`"Effective_At":%q`, genuineEffVal),
+			),
+		},
+		{
+			name: "trailing_tokens",
+			raw:  genuineStr + ` {"extra":true}`,
+		},
+		{
+			name: "null_bundle",
+			raw:  `null`,
+		},
+	}
+
+	for _, sc := range shadowCases {
+		if _, err := UnmarshalAuditProofBundleStrict([]byte(sc.raw)); !errors.Is(err, ErrIntegrityViolation) {
+			t.Fatalf("UnmarshalAuditProofBundleStrict(%s): expected ErrIntegrityViolation, got %v", sc.name, err)
+		}
+		var viaJSON AuditProofBundle
+		err := json.Unmarshal([]byte(sc.raw), &viaJSON)
+		if sc.name == "trailing_tokens" {
+			if err == nil {
+				t.Fatalf("json.Unmarshal(%s): expected error on trailing tokens, got nil", sc.name)
+			}
+		} else if !errors.Is(err, ErrIntegrityViolation) {
+			t.Fatalf("json.Unmarshal(%s): expected ErrIntegrityViolation, got %v", sc.name, err)
 		}
 	}
 }
