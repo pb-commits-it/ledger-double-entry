@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 860" width="1280" height="860" role="img" aria-labelledby="lde-title lde-desc">
-<title id="lde-title">ledger-double-entry — Write-Path Invariants and Two 100,000-Op SIGKILL Chaos Runs</title>
-<desc id="lde-desc">Engineering plate DWG LDE-01 showing two 100,000-op runs (25 SIGKILLs total): SQLite WAL (4,303 ops/s, 15 SIGKILLs) and PostgreSQL 17.12 (241 ops/s, 10 SIGKILLs) with 0 overdrafts, 0 duplicate postings, 0 broken hashes, and 0-cent conservation drift.</desc>
+<title id="lde-title">ledger-double-entry v0.2 — Write-Path Invariants and Two 100,000-Op SIGKILL Chaos Runs</title>
+<desc id="lde-desc">Engineering plate DWG LDE-01 REV E showing two 100,000-op v0.2 runs (25 SIGKILLs total): SQLite WAL (1,664 ops/s, 15 SIGKILLs) and PostgreSQL 17.12 (626 ops/s, 10 SIGKILLs) with FX clearing/rounding, atomic batches, Level-4 hash-chained outbox (0 gaps), 3 anchored RFC 9162 Merkle proofs, 0 overdrafts, 0 duplicate postings, 0 broken hashes, and 0-cent conservation drift.</desc>
 <metadata>
 Embedded Font Notices (SIL Open Font License 1.1; see assets/FONTS.md):
 - Instrument Serif (400 normal, 400 italic): Copyright 2022 The Instrument Serif Project Authors (github.com/Instrument/instrument-serif)
@@ -118,93 +118,93 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 <rect x="18" y="18" width="1244" height="824" fill="none" stroke="#1B1B22" stroke-width="1.25"/>
 <rect x="23" y="23" width="1234" height="814" fill="none" stroke="rgba(27,27,34,0.11)" stroke-width="1"/>
 <text x="42" y="52" class="serif" font-size="25">ledger-double-entry</text>
-<text x="256" y="51" class="serif-i" font-size="17">SIGKILL Process-Crash-Safe Double-Entry Accounting, Holds &amp; SHA-256 Chain</text>
+<text x="256" y="51" class="serif-i" font-size="17">v0.2 · FX, Batches, Schedules, RFC 9162 Merkle Proofs &amp; Level-4 Outbox</text>
 <text x="1238" y="50" class="cap" text-anchor="end">GO 1.24 · ZERO CGO · SQLITE WAL + PGX/V5 (TESTED PG 14–17) · MIT</text>
 <line x1="36" y1="68" x2="1244" y2="68" stroke="rgba(27,27,34,0.24)" stroke-width="1"/>
-<text x="42" y="92" class="cap">01 · WRITE-PATH INVARIANT PIPELINE — UNAUTH LOOPBACK ENGINE · COLLATE "C" LOCK ORDER · APPEND-ONLY TRIGGERS</text>
+<text x="42" y="92" class="cap">01 · v0.2 WRITE-PATH INVARIANT PIPELINE — LOOPBACK GUARD · 4-LEVEL COLLATE "C" LOCKS · MERKLE &amp; OUTBOX</text>
 <rect x="42" y="106" width="344" height="148" rx="2" fill="#F4F2EE" stroke="rgba(27,27,34,0.24)" stroke-width="1"/>
-<text x="58" y="126" class="cap" fill="#D8432A">HTTP / WIRE GATE (127.0.0.1 LOOPBACK)</text>
-<text x="58" y="147" class="sans-b" font-size="14">CSRF, Host &amp; Minor-Unit Guard</text>
+<text x="58" y="126" class="cap" fill="#D8432A">HTTP / METRICS GATE (127.0.0.1 LOOPBACK)</text>
+<text x="58" y="147" class="sans-b" font-size="14">Host/CSRF Guard &amp; Bounded Metrics</text>
 <line x1="58" y1="157" x2="370" y2="157" stroke="rgba(27,27,34,0.11)" stroke-width="1"/>
-<text x="58" y="177" class="mono" font-size="11">Unauth loopback; tenant_id = namespace</text>
-<text x="58" y="196" class="mono" font-size="11">Host loopback + Origin CSRF block (403)</text>
-<text x="58" y="215" class="mono" font-size="11">JSON + Idem-Key on tx &amp; hold mutations</text>
-<text x="58" y="234" class="mono" font-size="11">Body &lt;= 1 MiB · UseNumber() float reject</text>
+<text x="58" y="177" class="mono" font-size="11">Unauth loopback · Host/Origin CSRF 403</text>
+<text x="58" y="196" class="mono" font-size="11">8 Idem-Key routes · OpenAPI 1.1 parity</text>
+<text x="58" y="215" class="mono" font-size="11">Closed-enum /metrics &amp; /v1/metrics JSON</text>
+<text x="58" y="234" class="mono" font-size="11">UseNumber() int64 · reserved key guard</text>
 <line x1="392" y1="180" x2="456" y2="180" stroke="#1F3FA8" stroke-width="1.6" marker-end="url(#arr-cy)"/>
 <text x="424" y="168" class="mono-b" font-size="9.5" text-anchor="middle" fill="#1F3FA8">Byte Sort</text>
 <text x="424" y="197" class="mono" font-size="9.5" text-anchor="middle" fill="#5E5E68">COLLATE "C"</text>
 <rect x="462" y="106" width="372" height="148" rx="2" fill="rgba(31,63,168,0.12)" stroke="#1F3FA8" stroke-width="1.35"/>
-<text x="478" y="126" class="cap" fill="#1F3FA8">THREE-BUCKET ATOMIC BALANCE ENGINE</text>
-<text x="478" y="147" class="sans-b" font-size="14">Deadlock-Free Lock Hierarchy &amp; Holds</text>
+<text x="478" y="126" class="cap" fill="#1F3FA8">4-LEVEL ATOMIC ACCOUNTING ENGINE</text>
+<text x="478" y="147" class="sans-b" font-size="14">FX, Batches, Schedules &amp; Holds</text>
 <line x1="478" y1="157" x2="818" y2="157" stroke="rgba(27,27,34,0.11)" stroke-width="1"/>
-<text x="478" y="177" class="mono" font-size="11">L1 accounts -&gt; L2 holds -&gt; L3 tenant_heads</text>
-<text x="478" y="196" class="mono" font-size="11">Post-lock idem recheck (200 replay on race)</text>
-<text x="478" y="215" class="mono" font-size="11">Partial capture &lt;= held frees 100% pending</text>
-<text x="478" y="234" class="mono" font-size="11">CheckedInt64 math · SQLSTATE 40001 retry</text>
+<text x="478" y="177" class="mono" font-size="11">L1 accts -&gt; L2 holds/sched -&gt; L3/L4 heads</text>
+<text x="478" y="196" class="mono" font-size="11">big.Int rational FX + clearing/rounding</text>
+<text x="478" y="215" class="mono" font-size="11">1..100 atomic batches + effective dates</text>
+<text x="478" y="234" class="mono" font-size="11">Gap-free Level-4 hash-chained outbox</text>
 <line x1="840" y1="180" x2="904" y2="180" stroke="#1F3FA8" stroke-width="1.6" marker-end="url(#arr-cy)"/>
 <text x="872" y="168" class="mono-b" font-size="9.5" text-anchor="middle" fill="#1F3FA8">Immutable</text>
 <text x="872" y="197" class="mono" font-size="9.5" text-anchor="middle" fill="#5E5E68">0 Mutate</text>
 <rect x="910" y="106" width="328" height="148" rx="2" fill="#F4F2EE" stroke="rgba(27,27,34,0.24)" stroke-width="1"/>
-<text x="926" y="126" class="cap">JOURNAL STORE &amp; STREAMING AUDITOR</text>
+<text x="926" y="126" class="cap">AUDITOR &amp; RFC 9162 MERKLE PROOFS</text>
 <text x="926" y="147" class="sans-b" font-size="14">SQLite WAL &amp; PostgreSQL (14–17)</text>
 <line x1="926" y1="157" x2="1222" y2="157" stroke="rgba(27,27,34,0.11)" stroke-width="1"/>
 <text x="926" y="177" class="mono" font-size="11">UPDATE/DELETE/TRUNCATE -&gt; ABORT / 23000</text>
-<text x="926" y="196" class="mono" font-size="11">Full-header + canonical_legs SHA-256</text>
-<text x="926" y="215" class="mono" font-size="11">Single-query LEFT JOIN MVCC verify</text>
-<text x="926" y="234" class="mono" font-size="11">External --expect-seq / --expect-hash</text>
+<text x="926" y="196" class="mono" font-size="11">Hash-bound FX + eff-date + outbox audit</text>
+<text x="926" y="215" class="mono" font-size="11">MVCC point-in-time trial balances</text>
+<text x="926" y="234" class="mono" font-size="11">Offline anchored Merkle verify (exit 3)</text>
 <line x1="36" y1="272" x2="1244" y2="272" stroke="rgba(27,27,34,0.24)" stroke-width="1"/>
-<text x="42" y="296" class="cap">02 · HERO CHART — TWO 100,000-OP SIGKILL CHAOS RUNS (SQLITE WAL 15 KILLS &amp; LIVE POSTGRESQL 17.12 10 KILLS)</text>
-<text x="42" y="315" class="sans" font-size="12.5" fill="#3D3D47">Axis starts at 0 ops/s · 20 × 5,000-op windows per run (32 workers, 64 wallets) · cobalt bars = SQLite WAL · dashed ink trace = PostgreSQL 17.12</text>
+<text x="42" y="296" class="cap">02 · HERO CHART — TWO 100,000-OP v0.2 SIGKILL CHAOS RUNS (SQLITE WAL 15 KILLS &amp; PG 17.12 10 KILLS)</text>
+<text x="42" y="315" class="sans" font-size="12.5" fill="#3D3D47">Axis starts at 0 ops/s · 20 × 5,000-op windows per run (32 workers, 64 wallets, v0.2 mix) · cobalt bars = SQLite WAL · dashed ink trace = PostgreSQL 17.12</text>
 <line x1="98.0" y1="708.0" x2="918.0" y2="708.0" stroke="rgba(27,27,34,0.24)" stroke-width="1"/>
 <text x="88.0" y="711.5" class="mono" font-size="10.5" text-anchor="end">0</text>
 <line x1="98.0" y1="636.0" x2="918.0" y2="636.0" stroke="rgba(27,27,34,0.11)" stroke-width="1"/>
-<text x="88.0" y="639.5" class="mono" font-size="10.5" text-anchor="end">1,200</text>
+<text x="88.0" y="639.5" class="mono" font-size="10.5" text-anchor="end">800</text>
 <line x1="98.0" y1="564.0" x2="918.0" y2="564.0" stroke="rgba(27,27,34,0.11)" stroke-width="1"/>
-<text x="88.0" y="567.5" class="mono" font-size="10.5" text-anchor="end">2,400</text>
+<text x="88.0" y="567.5" class="mono" font-size="10.5" text-anchor="end">1,600</text>
 <line x1="98.0" y1="492.0" x2="918.0" y2="492.0" stroke="rgba(27,27,34,0.11)" stroke-width="1"/>
-<text x="88.0" y="495.5" class="mono" font-size="10.5" text-anchor="end">3,600</text>
+<text x="88.0" y="495.5" class="mono" font-size="10.5" text-anchor="end">2,400</text>
 <line x1="98.0" y1="420.0" x2="918.0" y2="420.0" stroke="rgba(27,27,34,0.11)" stroke-width="1"/>
-<text x="88.0" y="423.5" class="mono" font-size="10.5" text-anchor="end">4,800</text>
+<text x="88.0" y="423.5" class="mono" font-size="10.5" text-anchor="end">3,200</text>
 <line x1="98.0" y1="348.0" x2="918.0" y2="348.0" stroke="rgba(27,27,34,0.11)" stroke-width="1"/>
-<text x="88.0" y="351.5" class="mono" font-size="10.5" text-anchor="end">6,000</text>
-<rect x="103.0" y="386.2" width="31.0" height="321.8" fill="rgba(31,63,168,0.20)" stroke="#1F3FA8" stroke-width="1"/>
-<rect x="144.0" y="417.4" width="31.0" height="290.6" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<text x="88.0" y="351.5" class="mono" font-size="10.5" text-anchor="end">4,000</text>
+<rect x="103.0" y="649.1" width="31.0" height="58.9" fill="rgba(31,63,168,0.20)" stroke="#1F3FA8" stroke-width="1"/>
+<rect x="144.0" y="613.7" width="31.0" height="94.3" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="159.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="185.0" y="426.1" width="31.0" height="281.9" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="185.0" y="532.1" width="31.0" height="175.9" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="200.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="226.0" y="424.2" width="31.0" height="283.8" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="226.0" y="500.0" width="31.0" height="208.0" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="241.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="267.0" y="390.9" width="31.0" height="317.1" fill="rgba(31,63,168,0.20)" stroke="#1F3FA8" stroke-width="1"/>
-<rect x="308.0" y="389.6" width="31.0" height="318.4" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="267.0" y="475.9" width="31.0" height="232.1" fill="rgba(31,63,168,0.20)" stroke="#1F3FA8" stroke-width="1"/>
+<rect x="308.0" y="504.2" width="31.0" height="203.8" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="323.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="349.0" y="397.1" width="31.0" height="310.9" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="349.0" y="539.1" width="31.0" height="168.9" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="364.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="390.0" y="391.9" width="31.0" height="316.1" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="390.0" y="577.3" width="31.0" height="130.7" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="405.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="431.0" y="398.1" width="31.0" height="309.9" fill="rgba(31,63,168,0.20)" stroke="#1F3FA8" stroke-width="1"/>
-<rect x="472.0" y="401.9" width="31.0" height="306.1" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="431.0" y="540.7" width="31.0" height="167.3" fill="rgba(31,63,168,0.20)" stroke="#1F3FA8" stroke-width="1"/>
+<rect x="472.0" y="564.2" width="31.0" height="143.8" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="487.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="513.0" y="403.4" width="31.0" height="304.6" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="513.0" y="636.7" width="31.0" height="71.3" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="528.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="554.0" y="419.6" width="31.0" height="288.4" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="554.0" y="510.7" width="31.0" height="197.3" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="569.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="595.0" y="427.1" width="31.0" height="280.9" fill="rgba(31,63,168,0.20)" stroke="#1F3FA8" stroke-width="1"/>
-<rect x="636.0" y="451.0" width="31.0" height="257.0" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="595.0" y="559.0" width="31.0" height="149.0" fill="rgba(31,63,168,0.20)" stroke="#1F3FA8" stroke-width="1"/>
+<rect x="636.0" y="522.8" width="31.0" height="185.2" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="651.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="677.0" y="430.3" width="31.0" height="277.7" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="677.0" y="553.7" width="31.0" height="154.3" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="692.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="718.0" y="460.7" width="31.0" height="247.3" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="718.0" y="513.6" width="31.0" height="194.4" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="733.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="759.0" y="501.4" width="31.0" height="206.6" fill="rgba(31,63,168,0.20)" stroke="#1F3FA8" stroke-width="1"/>
-<rect x="800.0" y="545.8" width="31.0" height="162.2" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="759.0" y="535.9" width="31.0" height="172.1" fill="rgba(31,63,168,0.20)" stroke="#1F3FA8" stroke-width="1"/>
+<rect x="800.0" y="433.9" width="31.0" height="274.1" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="815.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="841.0" y="543.5" width="31.0" height="164.5" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="841.0" y="449.9" width="31.0" height="258.1" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="856.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<rect x="882.0" y="532.5" width="31.0" height="175.5" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
+<rect x="882.0" y="428.2" width="31.0" height="279.8" fill="rgba(31,63,168,0.20)" stroke="#D8432A" stroke-width="1"/>
 <circle cx="897.5" cy="354.0" r="2.8" fill="#D8432A"/>
-<polyline points="118.5,386.2 159.5,417.4 200.5,426.1 241.5,424.2 282.5,390.9 323.5,389.6 364.5,397.1 405.5,391.9 446.5,398.1 487.5,401.9 528.5,403.4 569.5,419.6 610.5,427.1 651.5,451.0 692.5,430.3 733.5,460.7 774.5,501.4 815.5,545.8 856.5,543.5 897.5,532.5" fill="none" stroke="#1F3FA8" stroke-width="1.85"/>
-<polyline points="118.5,664.4 159.5,688.9 200.5,687.2 241.5,684.4 282.5,691.4 323.5,696.1 364.5,666.6 405.5,631.1 446.5,618.8 487.5,635.3 528.5,639.5 569.5,695.3 610.5,691.9 651.5,696.8 692.5,692.0 733.5,686.5 774.5,692.5 815.5,706.1 856.5,685.7 897.5,684.8" fill="none" stroke="#1B1B22" stroke-width="1.6" stroke-dasharray="5,3"/>
-<text x="106.0" y="341.0" class="mono-b" font-size="10" fill="#D8432A">SQLite WAL: 4,303 ops/s (15 SIGKILLs, 7 ms med) · PostgreSQL 17.12: 241 ops/s (10 SIGKILLs, 18 ms med)</text>
+<polyline points="118.5,649.1 159.5,613.7 200.5,532.1 241.5,500.0 282.5,475.9 323.5,504.2 364.5,539.1 405.5,577.3 446.5,540.7 487.5,564.2 528.5,636.7 569.5,510.7 610.5,559.0 651.5,522.8 692.5,553.7 733.5,513.6 774.5,535.9 815.5,433.9 856.5,449.9 897.5,428.2" fill="none" stroke="#1F3FA8" stroke-width="1.85"/>
+<polyline points="118.5,686.0 159.5,667.7 200.5,675.5 241.5,669.7 282.5,673.4 323.5,671.1 364.5,650.5 405.5,628.9 446.5,660.8 487.5,650.9 528.5,614.6 569.5,597.1 610.5,591.1 651.5,608.6 692.5,618.7 733.5,643.6 774.5,610.2 815.5,604.5 856.5,593.2 897.5,601.8" fill="none" stroke="#1B1B22" stroke-width="1.6" stroke-dasharray="5,3"/>
+<text x="106.0" y="341.0" class="mono-b" font-size="10" fill="#D8432A">SQLite WAL: 1,664 ops/s (15 SIGKILLs, 12 ms med) · PostgreSQL 17.12: 626 ops/s (10 SIGKILLs, 25 ms med)</text>
 <line x1="98.0" y1="708.0" x2="98.0" y2="713.0" stroke="rgba(27,27,34,0.24)" stroke-width="1"/>
 <text x="98.0" y="727.0" class="mono" font-size="10" text-anchor="start">0</text>
 <line x1="303.0" y1="708.0" x2="303.0" y2="713.0" stroke="rgba(27,27,34,0.24)" stroke-width="1"/>
@@ -215,29 +215,29 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 <text x="713.0" y="727.0" class="mono" font-size="10" text-anchor="middle">75,000</text>
 <line x1="918.0" y1="708.0" x2="918.0" y2="713.0" stroke="rgba(27,27,34,0.24)" stroke-width="1"/>
 <text x="918.0" y="727.0" class="mono" font-size="10" text-anchor="end">100,000 ops</text>
-<text x="508.0" y="748" class="mono" font-size="10" text-anchor="middle" fill="#5E5E68">SQLite window range: 2,704–5,364 ops/s (p50 6.3 ms / p95 13.4 ms) · PostgreSQL 17.12 peak: 1,486 ops/s (p50 32.8 ms / p95 333.0 ms)</text>
-<text x="508.0" y="766" class="mono" font-size="10" text-anchor="middle" fill="#5E5E68">Recorded-run mid-SIGKILL replays (varies with kill timing): 7 on SQLite (3,341 total) · 33 on PostgreSQL (3,367 total)</text>
+<text x="508.0" y="748" class="mono" font-size="10" text-anchor="middle" fill="#5E5E68">SQLite window range: 654–3,109 ops/s (p50 13.2 ms / p95 50.0 ms) · PostgreSQL 17.12 peak: 1,299 ops/s (p50 27.2 ms / p95 185.4 ms)</text>
+<text x="508.0" y="766" class="mono" font-size="10" text-anchor="middle" fill="#5E5E68">Recorded-run mid-SIGKILL replays (varies with kill timing): 3 on SQLite (3,337 total) · 0 on PostgreSQL (3,334 total)</text>
 <rect x="944" y="340" width="294" height="432" rx="2" fill="#F4F2EE" stroke="rgba(27,27,34,0.24)" stroke-width="1"/>
-<text x="960" y="365" class="serif-i" font-size="17" fill="#1B1B22">"Two 100,000-op runs (25 SIGKILLs</text>
-<text x="960" y="386" class="serif-i" font-size="17" fill="#1B1B22">total): zero drift on SQLite WAL</text>
-<text x="960" y="407" class="serif-i" font-size="17" fill="#1B1B22">and PostgreSQL server-kill runs."</text>
+<text x="960" y="365" class="serif-i" font-size="17" fill="#1B1B22">"Two 100,000-op v0.2 runs (25 kills):</text>
+<text x="960" y="386" class="serif-i" font-size="17" fill="#1B1B22">zero drift across USD+EUR FX, batches,</text>
+<text x="960" y="407" class="serif-i" font-size="17" fill="#1B1B22">outbox chain &amp; RFC 9162 Merkle proofs."</text>
 <line x1="960" y1="420" x2="1222" y2="420" stroke="rgba(27,27,34,0.11)" stroke-width="1"/>
 <text x="960" y="441" class="mono" font-size="10.2" fill="#5E5E68">SQLite 100k sust.</text>
-<text x="1222" y="441" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">4,303 ops/s (23.24 s)</text>
+<text x="1222" y="441" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">1,664 ops/s (60.08 s)</text>
 <text x="960" y="464" class="mono" font-size="10.2" fill="#5E5E68">PG 17.12 100k sust.</text>
-<text x="1222" y="464" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">241 ops/s (414.87 s)</text>
+<text x="1222" y="464" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">626 ops/s (159.64 s)</text>
 <text x="960" y="487" class="mono" font-size="10.2" fill="#5E5E68">SIGKILLs (SQ / PG)</text>
-<text x="1222" y="487" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">15 (7 ms) / 10 (18 ms)</text>
+<text x="1222" y="487" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">15 (12 ms) / 10 (25 ms)</text>
 <text x="960" y="510" class="mono" font-size="10.2" fill="#5E5E68">Journal head seq</text>
-<text x="1222" y="510" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">96,001 / 96,001</text>
-<text x="960" y="533" class="mono" font-size="10.2" fill="#5E5E68">Transfers / Captures</text>
-<text x="1222" y="533" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">83,000 / 8,000 ea.</text>
-<text x="960" y="556" class="mono" font-size="10.2" fill="#5E5E68">Voids / Swept (rec.)</text>
-<text x="1222" y="556" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">2,500 / 2,500 ea.</text>
-<text x="960" y="579" class="mono" font-size="10.2" fill="#5E5E68">Scheduled replays</text>
-<text x="1222" y="579" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">3,334 / 3,334</text>
-<text x="960" y="602" class="mono" font-size="10.2" fill="#5E5E68">Recorded kill replays</text>
-<text x="1222" y="602" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">7 (SQ) · 33 (PG)</text>
+<text x="1222" y="510" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">100,002 / 100,002</text>
+<text x="960" y="533" class="mono" font-size="10.2" fill="#5E5E68">FX / Batches (ea.)</text>
+<text x="1222" y="533" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">2,000 / 2,000 (4k+4k seq)</text>
+<text x="960" y="556" class="mono" font-size="10.2" fill="#5E5E68">Outbox verified</text>
+<text x="1222" y="556" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">108,470 / 108,470</text>
+<text x="960" y="579" class="mono" font-size="10.2" fill="#5E5E68">Outbox gaps</text>
+<text x="1222" y="579" class="mono-b" font-size="10.2" text-anchor="end" fill="#1F3FA8">0 (SQ) · 0 (PG)</text>
+<text x="960" y="602" class="mono" font-size="10.2" fill="#5E5E68">Merkle proofs</text>
+<text x="1222" y="602" class="mono-b" font-size="10.2" text-anchor="end" fill="#1F3FA8">3/3 (SQ) · 3/3 (PG)</text>
 <text x="960" y="625" class="mono" font-size="10.2" fill="#5E5E68">Overdrafts blocked</text>
 <text x="1222" y="625" class="mono-b" font-size="10.2" text-anchor="end" fill="#1B1B22">4,000 / 4,000 (422)</text>
 <text x="960" y="648" class="mono" font-size="10.2" fill="#5E5E68">Overdrafts leaked</text>
@@ -252,6 +252,6 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 <text x="1222" y="740" class="mono-b" font-size="10.2" text-anchor="end" fill="#1F3FA8">0 c · 0 c ($0.00)</text>
 <line x1="23" y1="790" x2="1257" y2="790" stroke="#1B1B22" stroke-width="1"/>
 <rect x="24" y="791" width="1232" height="45" fill="#F3F1EC"/>
-<text x="42" y="809" class="mono-b" font-size="10.5" letter-spacing="0.055em">DWG LDE-01 · REV D · SCALE NTS · DRAWN P.E.B. · LEDGER-DOUBLE-ENTRY — TWO 100,000-OP SIGKILL RUNS (25 SIGKILLS TOTAL)</text>
-<text x="42" y="827" class="mono" font-size="9.5" letter-spacing="0.05em" fill="#5E5E68">ARTIFACTS: BENCHMARKS/{SQLITE,POSTGRES}-100K-SIGKILL.JSON · SQ TIP 41C77BFEE9..D2A6 · PG TIP 24336E4FF2..09EB · FONTS: SIL OFL 1.1</text>
+<text x="42" y="809" class="mono-b" font-size="10.5" letter-spacing="0.055em">DWG LDE-01 · REV E · SCALE NTS · DRAWN P.E.B. · LEDGER-DOUBLE-ENTRY v0.2 — TWO 100,000-OP SIGKILL RUNS (25 SIGKILLS TOTAL)</text>
+<text x="42" y="827" class="mono" font-size="9.5" letter-spacing="0.05em" fill="#5E5E68">ARTIFACTS: BENCHMARKS/{SQLITE,POSTGRES}-100K-SIGKILL.JSON · SQ TIP DAAB30BCFF..41E7 · PG TIP 4E06A2D7A9..1656 · FONTS: SIL OFL 1.1</text>
 </svg>

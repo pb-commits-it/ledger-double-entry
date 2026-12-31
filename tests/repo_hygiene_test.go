@@ -77,9 +77,15 @@ func TestNoInternalReviewLabels(t *testing.T) {
 		if walkErr != nil {
 			return walkErr
 		}
+		name := d.Name()
+		if name == ".git" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == "vendor" {
+			if name == "vendor" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -290,6 +296,10 @@ func TestIdempotencyKeyDocParity(t *testing.T) {
 		"/v1/holds",
 		"/v1/holds/{id}/capture",
 		"/v1/holds/{id}/void",
+		"/v1/fx/convert",
+		"/v1/batches",
+		"/v1/scheduled",
+		"/v1/scheduled/{id}/cancel",
 	}
 	for _, ep := range requiredEndpoints {
 		if !strings.Contains(openapi, ep+":") {
@@ -299,9 +309,49 @@ func TestIdempotencyKeyDocParity(t *testing.T) {
 			t.Errorf("README.md must explicitly document Idempotency-Key endpoint %q", ep)
 		}
 	}
-	for _, nonIdem := range []string{"POST /v1/accounts", "POST /v1/holds/sweep"} {
+	for _, nonIdem := range []string{
+		"POST /v1/accounts",
+		"POST /v1/holds/sweep",
+		"POST /v1/scheduled/materialize",
+		"POST /v1/outbox/ack",
+	} {
 		if !strings.Contains(readme, nonIdem) {
 			t.Errorf("README.md must document non-Idempotency-Key semantics for %q", nonIdem)
+		}
+	}
+}
+
+func TestRepoHygieneTreeAllowlist(t *testing.T) {
+	if os.Getenv("LEDGER_STRICT_TREE_ALLOWLIST") != "1" {
+		t.Skip("set LEDGER_STRICT_TREE_ALLOWLIST=1 to enforce strict top-level tree allowlist")
+	}
+	root := findRepoRoot(t)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", root, err)
+	}
+	allowed := map[string]bool{
+		".gitignore": true,
+		"LICENSE":    true,
+		"README.md":  true,
+		"go.mod":     true,
+		"go.sum":     true,
+		"api":        true,
+		"assets":     true,
+		"benchmarks": true,
+		"cmd":        true,
+		"internal":   true,
+		"pkg":        true,
+		"scripts":    true,
+		"tests":      true,
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == ".git" {
+			continue
+		}
+		if !allowed[name] {
+			t.Errorf("unexpected top-level repository entry %q", name)
 		}
 	}
 }
