@@ -180,13 +180,19 @@ func ValidateReportReconciliation(rep Report) error {
 		return fmt.Errorf("scheduled_replays(%d) + crash_recovery_replays(%d) != idempotent_replays(%d)",
 			rep.ScheduledReplays, rep.CrashRecoveryReplays, rep.IdempotentReplays)
 	}
-	if rep.TransfersPosted < 0 || rep.PartialCaptures < 0 || rep.HoldsVoided < 0 || rep.ExpiredHoldsSwept < 0 {
-		return fmt.Errorf("negative journal entry counters: transfers=%d captures=%d voids=%d swept=%d",
-			rep.TransfersPosted, rep.PartialCaptures, rep.HoldsVoided, rep.ExpiredHoldsSwept)
+	if rep.TransfersPosted < 0 || rep.PartialCaptures < 0 || rep.HoldsVoided < 0 || rep.ExpiredHoldsSwept < 0 ||
+		rep.SeedEntries < 0 || rep.FXConversionsPosted < 0 || rep.BatchesPosted < 0 || rep.BatchEntriesPosted < 0 {
+		return fmt.Errorf("negative journal entry counters: seeds=%d transfers=%d captures=%d voids=%d swept=%d fx=%d batches=%d batch_entries=%d",
+			rep.SeedEntries, rep.TransfersPosted, rep.PartialCaptures, rep.HoldsVoided, rep.ExpiredHoldsSwept,
+			rep.FXConversionsPosted, rep.BatchesPosted, rep.BatchEntriesPosted)
 	}
-	wantHeadSeq := uint64(1 + rep.TransfersPosted + rep.PartialCaptures + rep.HoldsVoided + int64(rep.ExpiredHoldsSwept))
+	baseSeeds := rep.SeedEntries
+	if baseSeeds == 0 {
+		baseSeeds = 1
+	}
+	wantHeadSeq := uint64(baseSeeds + rep.TransfersPosted + rep.PartialCaptures + rep.HoldsVoided + int64(rep.ExpiredHoldsSwept) + 2*rep.FXConversionsPosted + rep.BatchEntriesPosted)
 	if rep.HeadSeq != wantHeadSeq {
-		return fmt.Errorf("head_seq=%d != 1+transfers+captures+voids+swept (%d)", rep.HeadSeq, wantHeadSeq)
+		return fmt.Errorf("head_seq=%d != seeds+transfers+captures+voids+swept+2*fx+batch_entries (%d)", rep.HeadSeq, wantHeadSeq)
 	}
 
 	rank50 := (rep.TotalOperations*50 + 99) / 100

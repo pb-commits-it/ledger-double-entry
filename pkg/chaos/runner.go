@@ -18,6 +18,7 @@ type Config struct {
 	SigkillCycles int
 	Wallets       int
 	CodeGitSHA    string
+	EnableV02Mix  bool
 }
 
 type Provenance struct {
@@ -74,6 +75,13 @@ type Report struct {
 	PartialCaptures        int64          `json:"partial_captures"`
 	HoldsVoided            int64          `json:"holds_voided"`
 	ExpiredHoldsSwept      int            `json:"expired_holds_swept"`
+	SeedEntries            int64          `json:"seed_entries,omitempty"`
+	FXConversionsPosted    int64          `json:"fx_conversions_posted,omitempty"`
+	BatchesPosted          int64          `json:"batches_posted,omitempty"`
+	BatchEntriesPosted     int64          `json:"batch_entries_posted,omitempty"`
+	OutboxEventsVerified   uint64         `json:"outbox_events_verified,omitempty"`
+	OutboxGaps             int            `json:"outbox_gaps"`
+	MerkleProofsVerified   int            `json:"merkle_proofs_verified,omitempty"`
 	OverdraftRejections    int64          `json:"overdraft_rejections"`
 	IdempotentReplays      int64          `json:"idempotent_replays"`
 	ScheduledReplays       int64          `json:"scheduled_replays"`
@@ -172,11 +180,15 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	defer tr.CloseIdleConnections()
 
 	cs := &chaosState{
-		sup:          sup,
-		client:       &http.Client{Transport: tr, Timeout: 5 * time.Second},
-		tenant:       cfg.TenantID,
-		wallets:      cfg.Wallets,
-		walletDeltas: make([]atomic.Int64, cfg.Wallets),
+		sup:             sup,
+		client:          &http.Client{Transport: tr, Timeout: 15 * time.Second},
+		auditClient:     &http.Client{Transport: tr, Timeout: 120 * time.Second},
+		tenant:          cfg.TenantID,
+		wallets:         cfg.Wallets,
+		enableV02Mix:    cfg.EnableV02Mix,
+		seedEntries:     1,
+		walletDeltas:    make([]atomic.Int64, cfg.Wallets),
+		eurWalletDeltas: make([]atomic.Int64, cfg.Wallets),
 	}
 	if err := cs.seedAccounts(ctx); err != nil {
 		return Report{}, err

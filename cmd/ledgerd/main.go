@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -62,11 +63,30 @@ func main() {
 		addr             = flag.String("addr", "127.0.0.1:8080", "Listen TCP address (loopback required by default)")
 		allowNonLoopback = flag.Bool("allow-non-loopback", false, "Explicitly permit binding non-loopback network interfaces")
 		readyFile        = flag.String("ready-file", "", "Optional file path written atomically once TCP listener is bound")
+		logFormat        = flag.String("log-format", "text", "Log format: text | json")
 	)
 	flag.Parse()
 
+	lf := strings.ToLower(strings.TrimSpace(*logFormat))
+	if lf != "text" && lf != "json" {
+		fmt.Fprintf(os.Stderr, "ledgerd: invalid --log-format %q (expected text or json)\n", *logFormat)
+		os.Exit(2)
+	}
+	var logger *slog.Logger
+	if lf == "json" {
+		logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	}
+
+	logErr := func(msg string, err error) {
+		if logger != nil {
+			logger.Error(msg, "error", err.Error())
+		} else {
+			fmt.Fprintf(os.Stderr, "ledgerd: %s: %v\n", msg, err)
+		}
+	}
+
 	if err := httpapi.ValidateListenAddr(*addr, *allowNonLoopback); err != nil {
-		fmt.Fprintf(os.Stderr, "ledgerd: %v\n", err)
+		logErr("invalid listen address", err)
 		os.Exit(2)
 	}
 
@@ -75,25 +95,29 @@ func main() {
 
 	eng, closeFn, err := openEngine(ctx, *driver, *dsn)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ledgerd: init store: %v\n", err)
+		logErr("init store", err)
 		os.Exit(1)
 	}
 	defer closeFn()
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ledgerd: listen %s: %v\n", *addr, err)
+		logErr("listen "+*addr, err)
 		os.Exit(1)
 	}
 
 	actualAddr := ln.Addr().String()
 	if *readyFile != "" {
 		if err := writeReadyFileAtomic(*readyFile, actualAddr); err != nil {
-			fmt.Fprintf(os.Stderr, "ledgerd: write ready-file: %v\n", err)
+			logErr("write ready-file", err)
 			os.Exit(1)
 		}
 	}
-	fmt.Fprintf(os.Stdout, "ledgerd listening on http://%s (driver=%s)\n", actualAddr, *driver)
+	if logger != nil {
+		logger.Info("ledgerd listening", "addr", "http://"+actualAddr, "driver", *driver, "version", httpapi.ServerVersion)
+	} else {
+		fmt.Fprintf(os.Stdout, "ledgerd listening on http://%s (driver=%s)\n", actualAddr, *driver)
+	}
 
 	srv := httpapi.NewHTTPServer(actualAddr, httpapi.NewHandlerWithOptions(eng, httpapi.Options{
 		AllowNonLoopback: *allowNonLoopback,
@@ -113,7 +137,7 @@ func main() {
 		_ = srv.Shutdown(shutCtx)
 	case sErr := <-errCh:
 		if sErr != nil {
-			fmt.Fprintf(os.Stderr, "ledgerd: serve error: %v\n", sErr)
+			logErr("serve error", sErr)
 			os.Exit(1)
 		}
 	}

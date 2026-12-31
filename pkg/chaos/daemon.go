@@ -101,7 +101,7 @@ func (d *daemonSupervisor) startLocked(ctx context.Context) error {
 	}
 	d.cmd = cmd
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if err := ctx.Err(); err != nil {
 			_ = cmd.Process.Kill()

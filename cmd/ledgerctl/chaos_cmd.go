@@ -20,6 +20,7 @@ func runChaosCommand(args []string) int {
 	sigkills := fs.Int("sigkill-cycles", 15, "Number of real SIGKILL daemon crash/recovery cycles")
 	wallets := fs.Int("wallets", 64, "Number of guarded customer wallet accounts")
 	codeGitSHA := fs.String("code-git-sha", "", "Optional git commit SHA override for benchmark provenance")
+	v02Mix := fs.Bool("v02-mix", false, "Enable v0.2 multi-currency FX, atomic batches, outbox, and anchored Merkle proof verification")
 	jsonOut := fs.String("json-out", "", "Optional path to write full JSON benchmark artifact")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -38,6 +39,7 @@ func runChaosCommand(args []string) int {
 		SigkillCycles: *sigkills,
 		Wallets:       *wallets,
 		CodeGitSHA:    *codeGitSHA,
+		EnableV02Mix:  *v02Mix,
 	})
 	pretty, mErr := json.MarshalIndent(rep, "", "  ")
 	if mErr == nil {

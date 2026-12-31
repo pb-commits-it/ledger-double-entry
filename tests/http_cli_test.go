@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pb-commits-it/ledger-double-entry/pkg/chaos"
 	"github.com/pb-commits-it/ledger-double-entry/pkg/httpapi"
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger/sqlite"
@@ -181,14 +184,153 @@ func TestHTTPAndCLISuite(t *testing.T) {
 
 	// CLI verify-chain passes with matching --expect-seq 2 and fails (exit 1) when --expect-seq 99 detects rollback.
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
-	cmdOK := exec.Command(goBin, "run", "../cmd/ledgerctl", "verify-chain", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--expect-seq", "2")
-	var outBuf bytes.Buffer
-	cmdOK.Stdout, cmdOK.Stderr = &outBuf, &outBuf
-	if err := cmdOK.Run(); err != nil {
-		t.Fatalf("ledgerctl verify-chain --expect-seq 2 failed: %v\n%s", err, outBuf.String())
+	ctlBin := filepath.Join(t.TempDir(), "ledgerctl")
+	buildCmd := exec.Command(goBin, "build", "-o", ctlBin, "../cmd/ledgerctl")
+	if bOut, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build ledgerctl: %v\n%s", err, string(bOut))
 	}
-	cmdMismatch := exec.Command(goBin, "run", "../cmd/ledgerctl", "verify-chain", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--expect-seq", "99")
-	if err := cmdMismatch.Run(); err == nil {
-		t.Fatalf("expected ledgerctl verify-chain --expect-seq 99 to fail on anchor mismatch")
+
+	runCTL := func(stdinData []byte, args ...string) (int, string, string) {
+		cmd := exec.Command(ctlBin, args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if stdinData != nil {
+			cmd.Stdin = bytes.NewReader(stdinData)
+		}
+		err := cmd.Run()
+		rc := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				rc = exitErr.ExitCode()
+			} else {
+				t.Fatalf("exec ledgerctl %v: %v", args, err)
+			}
+		}
+		return rc, stdout.String(), stderr.String()
+	}
+
+	rc, outStr, errStr := runCTL(nil, "verify-chain", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--expect-seq", "2")
+	if rc != 0 {
+		t.Fatalf("ledgerctl verify-chain --expect-seq 2 failed rc=%d stderr=%s", rc, errStr)
+	}
+	var cliReceipt ledger.AuditReceipt
+	if err := json.Unmarshal([]byte(outStr), &cliReceipt); err != nil || cliReceipt.MerkleRoot == "" {
+		t.Fatalf("expected valid AuditReceipt with merkle_root, got out=%s err=%v", outStr, err)
+	}
+	if rc, _, _ := runCTL(nil, "verify-chain", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--expect-seq", "99"); rc != 1 {
+		t.Fatalf("expected exit 1 on --expect-seq 99, got %d", rc)
+	}
+
+	// Add a 3rd entry + scheduled due entry so export-proof, verify-proof, outbox, trial-balance, and scheduled CLI commands are fully exercised.
+	if code, _ := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/transfers", "idem-cli-3", `{"tenant_id":"t_http","currency":"USD","legs":[{"account_id":"acct_alice","direction":"debit","amount_minor":500},{"account_id":"acct_bob","direction":"credit","amount_minor":500}]}`); code != http.StatusCreated {
+		t.Fatalf("expected 201 on 3rd transfer, got %d", code)
+	}
+	dueISO := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
+	if code, out := doJSONReq(t, c, http.MethodPost, srv.URL+"/v1/scheduled", "idem-cli-sch", `{"tenant_id":"t_http","schedule_id":"sch_cli_1","currency":"USD","effective_at":"`+dueISO+`","legs":[{"account_id":"acct_alice","direction":"debit","amount_minor":100},{"account_id":"acct_bob","direction":"credit","amount_minor":100}]}`); code != http.StatusCreated {
+		t.Fatalf("expected 201 on /v1/scheduled, got %d %s", code, out)
+	}
+	if rc, outStr, errStr := runCTL(nil, "scheduled", "materialize", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http"); rc != 0 || !strings.Contains(outStr, `"posted":1`) {
+		t.Fatalf("ledgerctl scheduled materialize failed: rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+
+	// Refresh merkle_root at head_seq=4.
+	rc, outStr, errStr = runCTL(nil, "verify-chain", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http")
+	if rc != 0 || json.Unmarshal([]byte(outStr), &cliReceipt) != nil || cliReceipt.HeadSeq != 4 {
+		t.Fatalf("verify-chain at seq 4 failed: rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+
+	// Export proof for seq=2 with anchor_seq=2 (covered by anchor) and seq=4 with anchor_seq=2 (NOT covered by anchor).
+	proof2Path := filepath.Join(t.TempDir(), "proof2.json")
+	if rc, _, errStr := runCTL(nil, "export-proof", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--seq", "2", "--anchor-seq", "2", "--out", proof2Path); rc != 0 {
+		t.Fatalf("export-proof seq=2 failed rc=%d err=%s", rc, errStr)
+	}
+	proof2Bytes, err := os.ReadFile(proof2Path)
+	if err != nil {
+		t.Fatalf("read proof2: %v", err)
+	}
+	var p2 ledger.AuditProofBundle
+	if err := json.Unmarshal(proof2Bytes, &p2); err != nil {
+		t.Fatalf("unmarshal proof2: %v", err)
+	}
+
+	// verify-proof --file <path> --expect-root <root> -> exit 0, ANCHORED.
+	if rc, outStr, errStr := runCTL(nil, "verify-proof", "--file", proof2Path, "--expect-root", cliReceipt.MerkleRoot); rc != 0 || !strings.Contains(outStr, `"anchored":true`) {
+		t.Fatalf("verify-proof --expect-root failed: rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+	// verify-proof --file - --expect-root <root> with explicit stdin pipe -> exit 0, ANCHORED.
+	if rc, outStr, errStr := runCTL(proof2Bytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 0 || !strings.Contains(outStr, `"anchored":true`) {
+		t.Fatalf("verify-proof stdin failed: rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+	// verify-proof without trusted root -> fails closed exit 3, UNANCHORED.
+	if rc, outStr, _ := runCTL(nil, "verify-proof", "--file", proof2Path); rc != 3 || !strings.Contains(outStr, `"status":"UNANCHORED"`) {
+		t.Fatalf("expected exit 3 UNANCHORED without trusted root, got rc=%d out=%s", rc, outStr)
+	}
+	// verify-proof --allow-unanchored -> exit 0, UNANCHORED, verified=false.
+	if rc, outStr, _ := runCTL(nil, "verify-proof", "--file", proof2Path, "--allow-unanchored"); rc != 0 || !strings.Contains(outStr, `"status":"UNANCHORED"`) || !strings.Contains(outStr, `"verified":false`) {
+		t.Fatalf("expected exit 0 UNANCHORED with --allow-unanchored, got rc=%d out=%s", rc, outStr)
+	}
+	// verify-proof --expect-anchor-root when seq (2) <= anchor_seq (2) -> exit 0, ANCHORED.
+	if rc, outStr, errStr := runCTL(nil, "verify-proof", "--file", proof2Path, "--expect-anchor-root", p2.AnchorMerkleRoot, "--expect-anchor-seq", "2"); rc != 0 || !strings.Contains(outStr, `"anchored":true`) {
+		t.Fatalf("expected exit 0 ANCHORED for seq<=anchor_seq, got rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+
+	// Export seq=4 with anchor_seq=2 -> --expect-anchor-root alone MUST exit 3 (UNANCHORED).
+	proof4Path := filepath.Join(t.TempDir(), "proof4.json")
+	if rc, _, errStr := runCTL(nil, "export-proof", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--seq", "4", "--anchor-seq", "2", "--out", proof4Path); rc != 0 {
+		t.Fatalf("export-proof seq=4 failed rc=%d err=%s", rc, errStr)
+	}
+	if rc, outStr, _ := runCTL(nil, "verify-proof", "--file", proof4Path, "--expect-anchor-root", p2.AnchorMerkleRoot); rc != 3 || !strings.Contains(outStr, `"status":"UNANCHORED"`) {
+		t.Fatalf("expected exit 3 UNANCHORED for seq=4 > anchor_seq=2, got rc=%d out=%s", rc, outStr)
+	}
+
+	// Tampered proof -> exit 1, INVALID.
+	tamperedBytes := bytes.Replace(proof2Bytes, []byte(`"amount_minor": 4000`), []byte(`"amount_minor": 4001`), 1)
+	if rc, outStr, _ := runCTL(tamperedBytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 1 || !strings.Contains(outStr, `"status":"INVALID"`) {
+		t.Fatalf("expected exit 1 INVALID on tampered proof, got rc=%d out=%s", rc, outStr)
+	}
+
+	// CLI outbox read (json & table) + outbox ack + trial-balance --as-of-seq --format table + version.
+	if rc, outStr, errStr := runCTL(nil, "outbox", "read", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--limit", "5"); rc != 0 || !strings.Contains(outStr, `"events":[`) {
+		t.Fatalf("outbox read json failed: rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+	if rc, outStr, errStr := runCTL(nil, "outbox", "read", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--format", "table", "--limit", "5"); rc != 0 || !strings.Contains(outStr, "EVENT_SEQ") {
+		t.Fatalf("outbox read table failed: rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+	if rc, outStr, errStr := runCTL(nil, "outbox", "ack", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--consumer", "cli-c1", "--ack-seq", "3"); rc != 0 || !strings.Contains(outStr, `"last_acked_seq":3`) {
+		t.Fatalf("outbox ack failed: rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+	if rc, outStr, errStr := runCTL(nil, "trial-balance", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--as-of-seq", "1", "--format", "table"); rc != 0 || !strings.Contains(outStr, "POSTED_NORMAL") || !strings.Contains(outStr, "acct_alice") {
+		t.Fatalf("trial-balance table failed: rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+	if rc, outStr, errStr := runCTL(nil, "version"); rc != 0 || !strings.Contains(outStr, `"version":"0.2.0"`) || !strings.Contains(outStr, `"api_version":"1.1.0"`) {
+		t.Fatalf("version failed: rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+
+	// HTTP /metrics and /v1/metrics return 200 OK.
+	if code, body := doJSONReq(t, c, http.MethodGet, srv.URL+"/metrics", "", ""); code != http.StatusOK || !strings.Contains(string(body), "ledgerd_build_info") {
+		t.Fatalf("GET /metrics failed: code=%d body=%s", code, body)
+	}
+	if code, body := doJSONReq(t, c, http.MethodGet, srv.URL+"/v1/metrics", "", ""); code != http.StatusOK || !strings.Contains(string(body), `"version":"0.2.0"`) {
+		t.Fatalf("GET /v1/metrics failed: code=%d body=%s", code, body)
+	}
+
+	// v0.2 --v02-mix small SIGKILL chaos smoke run.
+	smokeRep, err := chaos.Run(ctx, chaos.Config{
+		Driver:        "sqlite",
+		DSN:           filepath.Join(t.TempDir(), "v02_smoke.db"),
+		TenantID:      "t_v02_smoke",
+		Txns:          300,
+		Workers:       8,
+		SigkillCycles: 2,
+		Wallets:       8,
+		EnableV02Mix:  true,
+	})
+	if err != nil {
+		t.Fatalf("v0.2 chaos smoke failed: %v", err)
+	}
+	if !smokeRep.Verified || smokeRep.FXConversionsPosted == 0 || smokeRep.BatchesPosted == 0 || smokeRep.BatchEntriesPosted == 0 || smokeRep.OutboxEventsVerified == 0 || smokeRep.OutboxGaps != 0 || smokeRep.MerkleProofsVerified != 3 {
+		t.Fatalf("unexpected v0.2 smoke report: %+v", smokeRep)
 	}
 }

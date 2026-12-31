@@ -194,6 +194,17 @@ func TestValidateReportReconciliationAcceptsBimodalAndUnimodal(t *testing.T) {
 	if err := chaos.ValidateReportReconciliation(unevenRep); err != nil {
 		t.Fatalf("uneven-window report unexpectedly failed reconciliation: %v", err)
 	}
+
+	// 4. v0.2 mix report with 2 seed entries, FX conversions (2 journal entries each), and batch entries.
+	v02Rep := buildSyntheticReport(t, unimodal)
+	v02Rep.SeedEntries = 2
+	v02Rep.FXConversionsPosted = 100
+	v02Rep.BatchesPosted = 50
+	v02Rep.BatchEntriesPosted = 100
+	v02Rep.HeadSeq = uint64(2 + v02Rep.TransfersPosted + 2*v02Rep.FXConversionsPosted + v02Rep.BatchEntriesPosted)
+	if err := chaos.ValidateReportReconciliation(v02Rep); err != nil {
+		t.Fatalf("v0.2 mix report unexpectedly failed reconciliation: %v", err)
+	}
 }
 
 func TestValidateReportReconciliationRejectsDrift(t *testing.T) {

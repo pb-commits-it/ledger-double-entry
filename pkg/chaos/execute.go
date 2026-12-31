@@ -248,11 +248,32 @@ func executeWindowedChaos(ctx context.Context, cfg Config, cs *chaosState, sup *
 	return verifyPostChaosInvariants(ctx, cfg, cs, elapsedMs, totalKills, latenciesUs, recoveryMs, sweptCount, windows, windowSorted)
 }
 
+func fetchBalance(client *http.Client, baseURL, tenant, acctID string) (ledger.AccountBalance, error) {
+	bResp, err := client.Get(baseURL + "/v1/accounts/" + acctID + "/balances?tenant_id=" + tenant)
+	if err != nil {
+		return ledger.AccountBalance{}, err
+	}
+	bRaw, _ := io.ReadAll(bResp.Body)
+	_ = bResp.Body.Close()
+	if bResp.StatusCode != http.StatusOK {
+		return ledger.AccountBalance{}, fmt.Errorf("GET balance %s status=%d body=%s", acctID, bResp.StatusCode, string(bRaw))
+	}
+	var bal ledger.AccountBalance
+	if err := json.Unmarshal(bRaw, &bal); err != nil {
+		return ledger.AccountBalance{}, err
+	}
+	return bal, nil
+}
+
 func verifyPostChaosInvariants(
 	ctx context.Context, cfg Config, cs *chaosState, elapsedMs int64, totalKills int,
 	latenciesUs, recoveryMs []int64, sweptCount int, windows []WindowSample, windowSorted [][]int64,
 ) (Report, error) {
-	resp, err := cs.client.Get(cs.sup.URL() + "/v1/audit/verify?tenant_id=" + cs.tenant)
+	auditClient := cs.auditClient
+	if auditClient == nil {
+		auditClient = cs.client
+	}
+	resp, err := auditClient.Get(cs.sup.URL() + "/v1/audit/verify?tenant_id=" + cs.tenant)
 	if err != nil {
 		return Report{}, fmt.Errorf("GET /v1/audit/verify: %w", err)
 	}
@@ -267,8 +288,19 @@ func verifyPostChaosInvariants(
 	if !receipt.Verified || resp.StatusCode != http.StatusOK {
 		brokenHashes = 1
 	}
-	if receipt.Verified && receipt.HeadSeq >= 1 {
-		nonSweepEntries := uint64(1 + cs.transfersPosted.Load() + cs.partialCaptures.Load() + cs.holdsVoided.Load())
+	seedEntries := cs.seedEntries
+	if seedEntries <= 0 {
+		seedEntries = 1
+	}
+	if receipt.Verified && receipt.HeadSeq >= uint64(seedEntries) {
+		nonSweepEntries := uint64(
+			seedEntries +
+				cs.transfersPosted.Load() +
+				cs.partialCaptures.Load() +
+				cs.holdsVoided.Load() +
+				2*cs.fxConversionsPosted.Load() +
+				cs.batchEntriesPosted.Load(),
+		)
 		if receipt.HeadSeq >= nonSweepEntries {
 			sweptCount = max(sweptCount, int(receipt.HeadSeq-nonSweepEntries))
 		}
@@ -278,14 +310,8 @@ func verifyPostChaosInvariants(
 	overdrafts, duplicates := 0, 0
 	for w := 0; w < cfg.Wallets; w++ {
 		wID := fmt.Sprintf("acct_w_%03d", w)
-		bResp, err := cs.client.Get(cs.sup.URL() + "/v1/accounts/" + wID + "/balances?tenant_id=" + cs.tenant)
+		bal, err := fetchBalance(auditClient, cs.sup.URL(), cs.tenant, wID)
 		if err != nil {
-			return Report{}, err
-		}
-		bRaw, _ := io.ReadAll(bResp.Body)
-		_ = bResp.Body.Close()
-		var bal ledger.AccountBalance
-		if err := json.Unmarshal(bRaw, &bal); err != nil {
 			return Report{}, err
 		}
 		if bal.Available < 0 {
@@ -298,10 +324,148 @@ func verifyPostChaosInvariants(
 		sumWallets += bal.PostedNormal
 	}
 
+	if cfg.EnableV02Mix {
+		for _, poolID := range []string{"acct_fx_clearing_usd", "acct_fx_fee_usd"} {
+			bal, err := fetchBalance(auditClient, cs.sup.URL(), cs.tenant, poolID)
+			if err != nil {
+				return Report{}, err
+			}
+			if bal.Available < 0 {
+				overdrafts++
+			}
+			leakedPending += bal.PendingDebits + bal.PendingCredits
+			sumWallets += bal.PostedNormal
+		}
+	}
+
 	drift := sumWallets - int64(cfg.Wallets)*walletSeedMinor
 	if drift < 0 {
 		drift = -drift
 	}
+
+	var (
+		outboxVerified uint64
+		outboxGaps     int
+		merkleVerified int
+		pitOK          = true
+	)
+	if cfg.EnableV02Mix {
+		var sumEUR int64
+		for w := 0; w < cfg.Wallets; w++ {
+			wID := fmt.Sprintf("acct_eur_w_%03d", w)
+			bal, err := fetchBalance(auditClient, cs.sup.URL(), cs.tenant, wID)
+			if err != nil {
+				return Report{}, err
+			}
+			if bal.Available < 0 {
+				overdrafts++
+			}
+			leakedPending += bal.PendingDebits + bal.PendingCredits
+			if bal.PostedNormal != cs.eurWalletDeltas[w].Load() {
+				duplicates++
+			}
+			sumEUR += bal.PostedNormal
+		}
+		for _, poolID := range []string{"acct_fx_clearing_eur", "acct_fx_rounding_eur"} {
+			bal, err := fetchBalance(auditClient, cs.sup.URL(), cs.tenant, poolID)
+			if err != nil {
+				return Report{}, err
+			}
+			if bal.Available < 0 {
+				overdrafts++
+			}
+			leakedPending += bal.PendingDebits + bal.PendingCredits
+			sumEUR += bal.PostedNormal
+		}
+		eurDrift := sumEUR - eurSeedTotalMinor
+		if eurDrift < 0 {
+			eurDrift = -eurDrift
+		}
+		drift += eurDrift
+
+		// Verify live outbox completeness & contiguity via GET /v1/outbox.
+		var afterSeq uint64
+		expectedSeq := uint64(1)
+		for {
+			oResp, err := auditClient.Get(fmt.Sprintf("%s/v1/outbox?tenant_id=%s&after_seq=%d&limit=1000", cs.sup.URL(), cs.tenant, afterSeq))
+			if err != nil {
+				return Report{}, fmt.Errorf("GET /v1/outbox: %w", err)
+			}
+			oRaw, _ := io.ReadAll(oResp.Body)
+			_ = oResp.Body.Close()
+			if oResp.StatusCode != http.StatusOK {
+				return Report{}, fmt.Errorf("GET /v1/outbox status=%d body=%s", oResp.StatusCode, string(oRaw))
+			}
+			var page ledger.OutboxPage
+			if err := json.Unmarshal(oRaw, &page); err != nil {
+				return Report{}, fmt.Errorf("decode OutboxPage: %w", err)
+			}
+			for _, ev := range page.Events {
+				if ev.EventSeq != expectedSeq {
+					outboxGaps++
+				}
+				expectedSeq = ev.EventSeq + 1
+				afterSeq = ev.EventSeq
+			}
+			if !page.HasMore || len(page.Events) == 0 {
+				if afterSeq != receipt.OutboxHeadSeq || receipt.OutboxEventsChecked != receipt.OutboxHeadSeq {
+					outboxGaps++
+				}
+				break
+			}
+		}
+		outboxVerified = receipt.OutboxEventsChecked
+
+		// Verify 3 offline anchored Merkle proofs (seq=1, seq=head/2, seq=head with anchor_seq=head/2)
+		// plus point-in-time trial balance at head/2.
+		if receipt.HeadSeq >= 2 && receipt.MerkleRoot != "" {
+			mid := receipt.HeadSeq / 2
+			proofURLs := []string{
+				fmt.Sprintf("%s/v1/audit/proof?tenant_id=%s&seq=1", cs.sup.URL(), cs.tenant),
+				fmt.Sprintf("%s/v1/audit/proof?tenant_id=%s&seq=%d", cs.sup.URL(), cs.tenant, mid),
+				fmt.Sprintf("%s/v1/audit/proof?tenant_id=%s&seq=%d&anchor_seq=%d", cs.sup.URL(), cs.tenant, receipt.HeadSeq, mid),
+			}
+			for _, u := range proofURLs {
+				pResp, err := auditClient.Get(u)
+				if err != nil {
+					return Report{}, fmt.Errorf("GET %s: %w", u, err)
+				}
+				pRaw, _ := io.ReadAll(pResp.Body)
+				_ = pResp.Body.Close()
+				if pResp.StatusCode != http.StatusOK {
+					return Report{}, fmt.Errorf("GET %s status=%d body=%s", u, pResp.StatusCode, string(pRaw))
+				}
+				var bundle ledger.AuditProofBundle
+				if err := json.Unmarshal(pRaw, &bundle); err != nil {
+					return Report{}, fmt.Errorf("decode AuditProofBundle: %w", err)
+				}
+				vres, vErr := ledger.VerifyAuditProofAnchored(bundle, ledger.AnchorVerifyOptions{
+					ExpectRoot: receipt.MerkleRoot,
+				})
+				if vErr == nil && vres.Verified && vres.Anchored {
+					merkleVerified++
+				}
+			}
+
+			tbResp, err := auditClient.Get(fmt.Sprintf("%s/v1/audit/trial-balance?tenant_id=%s&as_of_seq=%d", cs.sup.URL(), cs.tenant, mid))
+			if err != nil {
+				return Report{}, fmt.Errorf("GET /v1/audit/trial-balance: %w", err)
+			}
+			tbRaw, _ := io.ReadAll(tbResp.Body)
+			_ = tbResp.Body.Close()
+			var snap ledger.TrialBalanceSnapshot
+			if tbResp.StatusCode != http.StatusOK || json.Unmarshal(tbRaw, &snap) != nil || snap.CutSeq != mid {
+				pitOK = false
+			} else {
+				for _, tb := range snap.TrialBalances {
+					if tb.PostedDebits != tb.PostedCredits {
+						pitOK = false
+					}
+				}
+			}
+		}
+	}
+
 	slices.Sort(latenciesUs)
 	slices.Sort(recoveryMs)
 
@@ -314,6 +478,11 @@ func verifyPostChaosInvariants(
 		winP50s[i] = windows[i].P50LatencyUs
 	}
 	slices.Sort(winP50s)
+
+	v02OK := true
+	if cfg.EnableV02Mix {
+		v02OK = outboxGaps == 0 && outboxVerified > 0 && merkleVerified == 3 && pitOK
+	}
 
 	rep := Report{
 		Driver: cfg.Driver, TenantID: cfg.TenantID,
@@ -347,8 +516,17 @@ func verifyPostChaosInvariants(
 		ConservationDriftMinor: drift,
 		HeadSeq:                receipt.HeadSeq,
 		HeadHash:               receipt.HeadHash,
-		Verified:               receipt.Verified && overdrafts == 0 && duplicates == 0 && brokenHashes == 0 && leakedPending == 0 && drift == 0,
+		Verified:               receipt.Verified && overdrafts == 0 && duplicates == 0 && brokenHashes == 0 && leakedPending == 0 && drift == 0 && v02OK,
 		Windows:                windows,
+	}
+	if cfg.EnableV02Mix {
+		rep.SeedEntries = seedEntries
+		rep.FXConversionsPosted = cs.fxConversionsPosted.Load()
+		rep.BatchesPosted = cs.batchesPosted.Load()
+		rep.BatchEntriesPosted = cs.batchEntriesPosted.Load()
+		rep.OutboxEventsVerified = outboxVerified
+		rep.OutboxGaps = outboxGaps
+		rep.MerkleProofsVerified = merkleVerified
 	}
 	if !rep.Verified {
 		return rep, fmt.Errorf("chaos invariants failed: %+v", rep)

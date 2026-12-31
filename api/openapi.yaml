@@ -1,10 +1,12 @@
 openapi: 3.1.0
 info:
   title: ledger-double-entry HTTP API
-  version: 1.0.0
+  version: 1.1.0
   description: >
-    Double-entry accounting and two-phase pending-hold engine (int64 minor units only; SIGKILL-tested
-    on SQLite WAL and PostgreSQL 17.12, with conformance suite verified across PostgreSQL 14–17).
+    Double-entry accounting, two-phase pending-hold, multi-currency FX, atomic batch, scheduled
+    entry, RFC 6962/9162 Merkle audit-proof, and transactional outbox engine (int64 minor units
+    only; SIGKILL-tested on SQLite WAL and PostgreSQL 17, with conformance suite verified across
+    PostgreSQL 14–17).
     SCOPE & SECURITY: ledgerd is an unauthenticated local loopback daemon (127.0.0.1 by default),
     not hardened or benchmarked for direct internet exposure. tenant_id is a data-partitioning
     namespace rather than an authentication or authorization boundary; callers deploying ledgerd
@@ -21,9 +23,27 @@ paths:
       summary: Liveness probe
       responses:
         "200": { description: Engine healthy }
+  /metrics:
+    get:
+      summary: Bounded-cardinality Prometheus 0.0.4 metrics exposition
+      responses:
+        "200":
+          description: Prometheus text exposition
+          content:
+            text/plain:
+              schema: { type: string }
+  /v1/metrics:
+    get:
+      summary: Structured JSON metrics snapshot
+      responses:
+        "200":
+          description: Metrics snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MetricsSnapshot" }
   /v1/accounts:
     post:
-      summary: Create a tenant-scoped ledger account
+      summary: Create a tenant-scoped ledger account (uniqueness enforced on tenant_id + account_id; no Idempotency-Key header)
       requestBody:
         required: true
         content:
@@ -49,7 +69,7 @@ paths:
         "404": { description: Account not found }
   /v1/transfers:
     post:
-      summary: Post an atomic balanced multi-leg double-entry transfer
+      summary: Post an atomic balanced multi-leg double-entry transfer (with optional effective_at)
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
       requestBody:
@@ -60,7 +80,7 @@ paths:
       responses:
         "200": { description: Idempotent replay of previously committed entry }
         "201": { description: New immutable journal entry committed }
-        "400": { description: Missing Idempotency-Key header or non-integer amount_minor }
+        "400": { description: Missing Idempotency-Key header, reserved metadata key, or non-integer amount_minor }
         "403": { description: Cross-origin or non-loopback Host rejected }
         "409": { description: Idempotency-Key replayed with mutated payload }
         "413": { description: Request body exceeds 1 MiB limit }
@@ -97,6 +117,7 @@ paths:
               properties:
                 tenant_id: { type: string }
                 amount_minor: { type: integer, format: int64, minimum: 1 }
+                metadata: { type: object }
       responses:
         "200": { description: Idempotent replay }
         "201": { description: Hold captured into journal entry }
@@ -123,7 +144,7 @@ paths:
         "409": { description: Hold no longer active or idempotency payload mismatch }
   /v1/holds/sweep:
     post:
-      summary: Sweep holds for a single tenant that have expired as of server wall-clock UTC time
+      summary: Sweep holds for a single tenant that have expired as of server wall-clock UTC time (deterministic internal sweep keys; no Idempotency-Key header)
       requestBody:
         required: true
         content:
@@ -136,14 +157,163 @@ paths:
                 limit: { type: integer, minimum: 1 }
       responses:
         "200": { description: Count of expired holds released }
+  /v1/fx/convert:
+    post:
+      summary: Execute an atomic exact-rational dual-currency FX conversion with explicit clearing, fee, and rounding accounts
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FXConvertReq" }
+      responses:
+        "200": { description: Idempotent replay of committed FX conversion }
+        "201": { description: Dual-currency FX conversion committed }
+        "400": { description: Invalid FX parameters, float rate, or missing Idempotency-Key }
+        "409": { description: Idempotency-Key replayed with mutated payload }
+        "422": { description: Insufficient funds, currency mismatch, or int64 overflow }
+  /v1/batches:
+    post:
+      summary: Post an all-or-nothing atomic multi-entry journal batch (1..100 entries)
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BatchReq" }
+      responses:
+        "200": { description: Idempotent replay of committed batch }
+        "201": { description: Batch committed atomically }
+        "400": { description: Invalid batch size, reserved metadata key, or missing Idempotency-Key }
+        "409": { description: Idempotency-Key replayed with mutated payload }
+        "422": { description: Intra-batch overdraft, unbalanced entry, or currency mismatch }
+  /v1/scheduled:
+    post:
+      summary: Create a durable scheduled future-dated journal entry
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ScheduleReq" }
+      responses:
+        "200": { description: Idempotent replay of scheduled entry }
+        "201": { description: Scheduled entry created }
+        "400": { description: Invalid schedule parameters or missing Idempotency-Key }
+        "409": { description: Duplicate schedule_id or Idempotency-Key payload conflict }
+        "422": { description: Unbalanced legs or currency mismatch }
+  /v1/scheduled/materialize:
+    post:
+      summary: Materialize pending scheduled entries due as of server wall-clock UTC time (deterministic internal keys; no Idempotency-Key header)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id]
+              properties:
+                tenant_id: { type: string }
+                limit: { type: integer, minimum: 1 }
+      responses:
+        "200": { description: Count of materialized posted and failed scheduled entries }
+        "400": { description: Invalid tenant_id or disallowed client as_of field }
+  /v1/scheduled/{id}/cancel:
+    post:
+      summary: Cancel a pending scheduled journal entry
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id]
+              properties:
+                tenant_id: { type: string }
+      responses:
+        "200": { description: Scheduled entry canceled or idempotently replayed }
+        "404": { description: Scheduled entry not found }
+        "409": { description: Scheduled entry no longer pending or Idempotency-Key payload conflict }
   /v1/audit/verify:
     get:
-      summary: Stream-verify monotonic SHA-256 hash chain and conservation invariants
+      summary: Stream-verify monotonic SHA-256 journal hash chain, FX proofs, effective-date bijection, outbox hash chain, Merkle root, and conservation invariants
       parameters:
         - { name: tenant_id, in: query, required: true, schema: { type: string } }
       responses:
-        "200": { description: Chain and trial balance verified }
+        "200": { description: Chain, outbox, and trial balance verified }
         "409": { description: Tampering or conservation violation detected (includes corrupted_seq) }
+  /v1/audit/trial-balance:
+    get:
+      summary: Compute a consistent point-in-time trial balance at head, as_of_seq, as_of_committed_at, or as_of_effective_at
+      parameters:
+        - { name: tenant_id, in: query, required: true, schema: { type: string } }
+        - { name: as_of_seq, in: query, required: false, schema: { type: integer, format: int64, minimum: 0 } }
+        - { name: as_of_committed_at, in: query, required: false, schema: { type: string, format: date-time } }
+        - { name: as_of_effective_at, in: query, required: false, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: Point-in-time trial balance snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrialBalanceSnapshot" }
+        "400": { description: Invalid or conflicting time selectors }
+        "404": { description: Requested sequence out of range }
+        "409": { description: Integrity violation detected }
+  /v1/audit/proof:
+    get:
+      summary: Export a self-contained RFC 6962/9162 Merkle inclusion and optional consistency audit proof bundle
+      parameters:
+        - { name: tenant_id, in: query, required: true, schema: { type: string } }
+        - { name: seq, in: query, required: true, schema: { type: integer, format: int64, minimum: 1 } }
+        - { name: up_to_seq, in: query, required: false, schema: { type: integer, format: int64, minimum: 1 } }
+        - { name: anchor_seq, in: query, required: false, schema: { type: integer, format: int64, minimum: 1 } }
+      responses:
+        "200":
+          description: Self-contained offline audit proof bundle
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditProofBundle" }
+        "400": { description: Missing or malformed sequence parameters }
+        "404": { description: Sequence out of range }
+        "409": { description: Hash-chain linkage integrity violation }
+  /v1/outbox:
+    get:
+      summary: Poll gap-free hash-chained transactional outbox events
+      parameters:
+        - { name: tenant_id, in: query, required: true, schema: { type: string } }
+        - { name: after_seq, in: query, required: false, schema: { type: integer, format: int64, minimum: 0 } }
+        - { name: consumer_id, in: query, required: false, schema: { type: string } }
+        - { name: event_type, in: query, required: false, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000 } }
+      responses:
+        "200":
+          description: Contiguous page of outbox events
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OutboxPage" }
+        "400": { description: Invalid query parameters or unknown event_type }
+  /v1/outbox/ack:
+    post:
+      summary: Atomically advance a consumer checkpoint monotonically (no Idempotency-Key header; monotonic upsert)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OutboxAckReq" }
+      responses:
+        "200":
+          description: Updated monotonic consumer checkpoint
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OutboxCheckpoint" }
+        "400": { description: Invalid tenant_id or consumer_id }
+        "422": { description: ack_seq exceeds current tenant outbox head_event_seq }
 components:
   parameters:
     IdempotencyKey:
@@ -176,6 +346,8 @@ components:
         tenant_id: { type: string }
         currency: { type: string }
         legs: { type: array, minItems: 2, items: { $ref: "#/components/schemas/Leg" } }
+        effective_at: { type: string, format: date-time }
+        metadata: { type: object }
     HoldReq:
       type: object
       required: [tenant_id, debit_account_id, credit_account_id, currency, amount_minor, expires_at]
@@ -187,6 +359,65 @@ components:
         currency: { type: string }
         amount_minor: { type: integer, format: int64, minimum: 1 }
         expires_at: { type: string, format: date-time }
+        metadata: { type: object }
+    FXConvertReq:
+      type: object
+      required:
+        - tenant_id
+        - source_account_id
+        - source_clearing_account_id
+        - dest_clearing_account_id
+        - dest_account_id
+        - rounding_account_id
+        - source_currency
+        - dest_currency
+        - source_amount_minor
+        - rate_num
+        - rate_den
+        - rounding_mode
+      properties:
+        tenant_id: { type: string }
+        source_account_id: { type: string }
+        source_clearing_account_id: { type: string }
+        fee_account_id: { type: string }
+        dest_clearing_account_id: { type: string }
+        dest_account_id: { type: string }
+        rounding_account_id: { type: string }
+        source_currency: { type: string }
+        dest_currency: { type: string }
+        source_amount_minor: { type: integer, format: int64, minimum: 1 }
+        fee_minor: { type: integer, format: int64, minimum: 0 }
+        rate_num: { type: integer, format: int64, minimum: 1 }
+        rate_den: { type: integer, format: int64, minimum: 1 }
+        rounding_mode: { type: string, enum: [floor, ceil, half_even] }
+        metadata: { type: object }
+    BatchReq:
+      type: object
+      required: [tenant_id, entries]
+      properties:
+        tenant_id: { type: string }
+        entries:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            required: [currency, legs]
+            properties:
+              currency: { type: string }
+              legs: { type: array, minItems: 2, items: { $ref: "#/components/schemas/Leg" } }
+              effective_at: { type: string, format: date-time }
+              metadata: { type: object }
+    ScheduleReq:
+      type: object
+      required: [tenant_id, currency, legs, effective_at]
+      properties:
+        tenant_id: { type: string }
+        schedule_id: { type: string }
+        currency: { type: string }
+        legs: { type: array, minItems: 2, items: { $ref: "#/components/schemas/Leg" } }
+        effective_at: { type: string, format: date-time }
+        metadata: { type: object }
     AccountBalance:
       type: object
       required: [tenant_id, account_id, currency, posted_debits, posted_credits, pending_debits, pending_credits, posted_normal, pending_outflow, available]
@@ -201,3 +432,71 @@ components:
         posted_normal: { type: integer, format: int64 }
         pending_outflow: { type: integer, format: int64 }
         available: { type: integer, format: int64 }
+    TrialBalanceSnapshot:
+      type: object
+      required: [tenant_id, mode, cut_seq, cut_hash, snapshot_head_seq, snapshot_head_hash, entries_included, accounts, trial_balances, computed_at]
+      properties:
+        tenant_id: { type: string }
+        mode: { type: string, enum: [head, seq, committed_at, effective_at] }
+        cut_seq: { type: integer, format: int64 }
+        cut_hash: { type: string }
+        snapshot_head_seq: { type: integer, format: int64 }
+        snapshot_head_hash: { type: string }
+        entries_included: { type: integer, format: int64 }
+        accounts: { type: array, items: { type: object } }
+        trial_balances: { type: array, items: { type: object } }
+        computed_at: { type: string, format: date-time }
+    AuditProofBundle:
+      type: object
+      required: [proof_version, tenant_id, up_to_seq, head_hash, merkle_root, entry, entry_committed_ns, entry_metadata_json, inclusion_proof]
+      properties:
+        proof_version: { type: string }
+        tenant_id: { type: string }
+        up_to_seq: { type: integer, format: int64 }
+        head_hash: { type: string }
+        merkle_root: { type: string }
+        entry: { type: object }
+        entry_committed_ns: { type: integer, format: int64 }
+        entry_metadata_json: { type: string }
+        inclusion_proof: { type: array, items: { type: object } }
+        anchor_seq: { type: integer, format: int64 }
+        anchor_merkle_root: { type: string }
+        consistency_proof: { type: array, items: { type: string } }
+    OutboxPage:
+      type: object
+      required: [tenant_id, events, next_seq, head_event_seq, has_more]
+      properties:
+        tenant_id: { type: string }
+        events: { type: array, items: { type: object } }
+        next_seq: { type: integer, format: int64 }
+        head_event_seq: { type: integer, format: int64 }
+        has_more: { type: boolean }
+    OutboxAckReq:
+      type: object
+      required: [tenant_id, consumer_id, ack_seq]
+      properties:
+        tenant_id: { type: string }
+        consumer_id: { type: string }
+        ack_seq: { type: integer, format: int64, minimum: 0 }
+    OutboxCheckpoint:
+      type: object
+      required: [tenant_id, consumer_id, last_acked_seq, head_event_seq, lag, updated_at]
+      properties:
+        tenant_id: { type: string }
+        consumer_id: { type: string }
+        last_acked_seq: { type: integer, format: int64 }
+        head_event_seq: { type: integer, format: int64 }
+        lag: { type: integer, format: int64 }
+        updated_at: { type: string, format: date-time }
+    MetricsSnapshot:
+      type: object
+      required: [version, go_version, uptime_seconds, http_requests_in_flight, http_requests_total, http_request_duration_seconds, operations_total, guard_rejections_total]
+      properties:
+        version: { type: string }
+        go_version: { type: string }
+        uptime_seconds: { type: number }
+        http_requests_in_flight: { type: integer, format: int64 }
+        http_requests_total: { type: array, items: { type: object } }
+        http_request_duration_seconds: { type: object }
+        operations_total: { type: array, items: { type: object } }
+        guard_rejections_total: { type: object }
