@@ -123,7 +123,7 @@ func (s *Store) ScheduleEntry(ctx context.Context, cmd ledger.ScheduledEntryComm
 		return nil
 	})
 	if cname, dup := isUniqueViolationPG(err); dup {
-		if isIdemConstraint(cname) {
+		if isIdemConstraint(cname) || cname == "scheduled_entries_pkey" {
 			if existing, ok, rErr := checkIdempotentSchedulePG(ctx, s.pool, validCmd.TenantID, validCmd.IdempotencyKey, reqHash); rErr != nil || ok {
 				return existing, rErr
 			}
@@ -231,6 +231,32 @@ func (s *Store) MaterializeScheduledEntries(ctx context.Context, tenantID string
 				return nil
 			}
 
+			// Reconcile out-of-band status resets before validating funds or mutating balances.
+			schedIdemKey := ledger.ScheduleIdemPrefix + c.scheduleID
+			schedEntryID := ledger.DeterministicID("jrn", c.tenantID, schedIdemKey)
+			var existingEntryID string
+			var existingSeq int64
+			err = tx.QueryRow(ctx,
+				`SELECT entry_id, seq FROM journal_entries
+				 WHERE tenant_id = $1 AND (idempotency_key = $2 OR entry_id = $3)`,
+				c.tenantID, schedIdemKey, schedEntryID,
+			).Scan(&existingEntryID, &existingSeq)
+			if err == nil {
+				nowNs := time.Now().UTC().UnixNano()
+				if _, err := tx.Exec(ctx,
+					`UPDATE scheduled_entries SET status = $1, posted_entry_id = $2, posted_entry_seq = $3, updated_ns = $4
+					 WHERE tenant_id = $5 AND schedule_id = $6`,
+					ledger.ScheduleStatusPosted, existingEntryID, existingSeq, nowNs, c.tenantID, c.scheduleID,
+				); err != nil {
+					return err
+				}
+				outcome = "skipped"
+				return nil
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+
 			var legs []ledger.Leg
 			if err := json.Unmarshal([]byte(legsJSON), &legs); err != nil {
 				return err
@@ -292,7 +318,7 @@ func (s *Store) MaterializeScheduledEntries(ctx context.Context, tenantID string
 			// Level 3: Lock tenant_heads and append scheduled journal entry.
 			entry, err := appendJournalEntryCorePG(
 				ctx, tx, c.tenantID, ledger.EntryTransfer,
-				ledger.ScheduleIdemPrefix+c.scheduleID, "", currency, legs, entryMeta,
+				schedIdemKey, "", currency, legs, entryMeta,
 			)
 			if err != nil {
 				return err
@@ -323,8 +349,8 @@ func (s *Store) MaterializeScheduledEntries(ctx context.Context, tenantID string
 			outcome = "posted"
 			return nil
 		})
-		if cname, dup := isUniqueViolationPG(err); dup && cname == "journal_entries_tenant_id_idempotency_key_key" {
-			err = nil
+		if cname, dup := isUniqueViolationPG(err); dup && isJournalDupConstraint(cname) {
+			err = s.reconcileCollidedSchedulePG(ctx, c.tenantID, c.scheduleID, sortedIDs)
 			outcome = "skipped"
 		}
 		if err != nil {
@@ -338,6 +364,47 @@ func (s *Store) MaterializeScheduledEntries(ctx context.Context, tenantID string
 		}
 	}
 	return res, nil
+}
+
+func (s *Store) reconcileCollidedSchedulePG(ctx context.Context, tenantID, scheduleID string, sortedIDs []string) error {
+	schedIdemKey := ledger.ScheduleIdemPrefix + scheduleID
+	schedEntryID := ledger.DeterministicID("jrn", tenantID, schedIdemKey)
+	return s.withRetryTx(ctx, func(tx pgx.Tx) error {
+		if _, err := lockAccountsForUpdatePG(ctx, tx, tenantID, sortedIDs); err != nil {
+			return err
+		}
+		var status string
+		err := tx.QueryRow(ctx,
+			`SELECT status FROM scheduled_entries WHERE tenant_id = $1 AND schedule_id = $2 FOR UPDATE`,
+			tenantID, scheduleID,
+		).Scan(&status)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && status != ledger.ScheduleStatusPending) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var existingEntryID string
+		var existingSeq int64
+		err = tx.QueryRow(ctx,
+			`SELECT entry_id, seq FROM journal_entries
+			 WHERE tenant_id = $1 AND (idempotency_key = $2 OR entry_id = $3)`,
+			tenantID, schedIdemKey, schedEntryID,
+		).Scan(&existingEntryID, &existingSeq)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		nowNs := time.Now().UTC().UnixNano()
+		_, err = tx.Exec(ctx,
+			`UPDATE scheduled_entries SET status = $1, posted_entry_id = $2, posted_entry_seq = $3, updated_ns = $4
+			 WHERE tenant_id = $5 AND schedule_id = $6`,
+			ledger.ScheduleStatusPosted, existingEntryID, existingSeq, nowNs, tenantID, scheduleID,
+		)
+		return err
+	})
 }
 
 func markScheduleFailedPG(ctx context.Context, tx pgx.Tx, tenantID, scheduleID, reason string, outcome *string) error {

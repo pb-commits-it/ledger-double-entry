@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pb-commits-it/ledger-double-entry/internal/testpgsim"
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger/postgres"
@@ -176,5 +177,114 @@ func TestPostgresConformanceAnd40001Retry(t *testing.T) {
 	}
 	if sim != nil && sim.RetriesObserved() == 0 {
 		t.Fatalf("expected 40001 retry path to execute")
+	}
+}
+
+func TestPostgresDuplicateJournalEntryConstraintAndDisjointConflicts(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify testpgsim reports PostgreSQL's real UNIQUE(tenant_id, entry_id) constraint name
+	// first on duplicate journal entry inserts.
+	sim := testpgsim.NewPool(testpgsim.Options{EnforceByteLockOrder: true})
+	defer sim.Close()
+	simStore := postgres.NewWithPool(sim)
+	if err := simStore.Migrate(ctx); err != nil {
+		t.Fatalf("sim Migrate: %v", err)
+	}
+	const simTenant = "t_pg_dup_constraint"
+	for _, req := range []ledger.CreateAccountReq{
+		{TenantID: simTenant, AccountID: "acct_src", Name: "Src", Currency: "USD", NormalSide: ledger.DebitNormal, EnforceNonNegative: false},
+		{TenantID: simTenant, AccountID: "acct_dst", Name: "Dst", Currency: "USD", NormalSide: ledger.CreditNormal, EnforceNonNegative: true},
+	} {
+		if _, err := simStore.CreateAccount(ctx, req); err != nil {
+			t.Fatalf("CreateAccount(%s): %v", req.AccountID, err)
+		}
+	}
+	posted, err := simStore.PostTransfer(ctx, ledger.PostCommand{
+		TenantID: simTenant, IdempotencyKey: "dup-check-1", Currency: "USD",
+		Legs: []ledger.Leg{
+			{AccountID: "acct_src", Direction: ledger.Debit, AmountMinor: 100},
+			{AccountID: "acct_dst", Direction: ledger.Credit, AmountMinor: 100},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed transfer: %v", err)
+	}
+	zero32 := make([]byte, 32)
+	_, dupErr := sim.Exec(ctx,
+		`INSERT INTO journal_entries (tenant_id, seq, entry_id, entry_type, idempotency_key, hold_id, currency, metadata_json, committed_ns, prev_hash, entry_hash)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		simTenant, int64(2), posted.EntryID, ledger.EntryTransfer, "dup-check-1", "", "USD", "{}", time.Now().UTC().UnixNano(), zero32, zero32,
+	)
+	var pgErr *pgconn.PgError
+	if !errors.As(dupErr, &pgErr) || pgErr.Code != "23505" || pgErr.ConstraintName != "journal_entries_tenant_id_entry_id_key" {
+		t.Fatalf("expected 23505 journal_entries_tenant_id_entry_id_key from testpgsim, got %v", dupErr)
+	}
+
+	// Concurrent same-key conflicting writes on disjoint accounts must return ErrIdempotencyConflict,
+	// never a raw SQLSTATE 23505 internal error (runs on testpgsim or live PostgreSQL when DATABASE_URL is set).
+	s, _ := openTestPGStore(t)
+	tenant := fmt.Sprintf("t_pg_disjoint_%d", time.Now().UnixNano())
+	for _, req := range []ledger.CreateAccountReq{
+		{TenantID: tenant, AccountID: "acct_t1", Name: "T1", Currency: "USD", NormalSide: ledger.DebitNormal, EnforceNonNegative: false},
+		{TenantID: tenant, AccountID: "acct_u1", Name: "U1", Currency: "USD", NormalSide: ledger.CreditNormal, EnforceNonNegative: true},
+		{TenantID: tenant, AccountID: "acct_t2", Name: "T2", Currency: "USD", NormalSide: ledger.DebitNormal, EnforceNonNegative: false},
+		{TenantID: tenant, AccountID: "acct_u2", Name: "U2", Currency: "USD", NormalSide: ledger.CreditNormal, EnforceNonNegative: true},
+	} {
+		if _, err := s.CreateAccount(ctx, req); err != nil {
+			t.Fatalf("CreateAccount(%s): %v", req.AccountID, err)
+		}
+	}
+
+	for trial := 0; trial < 25; trial++ {
+		idemKey := fmt.Sprintf("disjoint-batch-conflict-%02d", trial)
+		start := make(chan struct{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for side := 0; side < 2; side++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				src, dst := "acct_t1", "acct_u1"
+				amt := int64(100)
+				if idx == 1 {
+					src, dst = "acct_t2", "acct_u2"
+					amt = 200
+				}
+				_, err := s.PostBatch(ctx, ledger.BatchCommand{
+					TenantID: tenant, IdempotencyKey: idemKey,
+					Entries: []ledger.BatchEntrySpec{
+						{Currency: "USD", Legs: []ledger.Leg{
+							{AccountID: src, Direction: ledger.Debit, AmountMinor: amt},
+							{AccountID: dst, Direction: ledger.Credit, AmountMinor: amt},
+						}},
+					},
+				})
+				errs[idx] = err
+			}(side)
+		}
+		close(start)
+		wg.Wait()
+
+		okCnt, conflictCnt := 0, 0
+		for _, e := range errs {
+			switch {
+			case e == nil:
+				okCnt++
+			case errors.Is(e, ledger.ErrIdempotencyConflict):
+				conflictCnt++
+			default:
+				t.Fatalf("trial %d: unexpected error on disjoint-account conflict race: %v", trial, e)
+			}
+		}
+		if okCnt != 1 || conflictCnt != 1 {
+			t.Fatalf("trial %d: expected 1 commit + 1 ErrIdempotencyConflict, got ok=%d conflict=%d errs=%v", trial, okCnt, conflictCnt, errs)
+		}
+	}
+
+	rec, err := s.VerifyIntegrity(ctx, tenant)
+	if err != nil || !rec.Verified || rec.HeadSeq != 25 {
+		t.Fatalf("VerifyIntegrity after disjoint conflict races: rec=%+v err=%v", rec, err)
 	}
 }

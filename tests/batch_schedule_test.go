@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/pb-commits-it/ledger-double-entry/internal/testpgsim"
 	"github.com/pb-commits-it/ledger-double-entry/pkg/httpapi"
 	"github.com/pb-commits-it/ledger-double-entry/pkg/ledger"
@@ -615,5 +616,360 @@ func TestBatchAndScheduleSQLitePostgresHTTPAndTamper(t *testing.T) {
 		if _, err := live.Pool().Exec(ctx, `TRUNCATE journal_entry_effective_dates`); err == nil {
 			t.Fatalf("expected live PG trigger to block effective_dates TRUNCATE")
 		}
+	}
+}
+
+type scheduledCollisionHarness struct {
+	name                   string
+	eng                    batchScheduleEngine
+	tenant                 string
+	expectGuardRejectReset func(t *testing.T, scheduleID string)
+	expectGuardRejectLegs  func(t *testing.T, scheduleID string)
+	resetToPending         func(t *testing.T, scheduleID string)
+	readScheduleState      func(t *testing.T, scheduleID string) (status, postedID string, postedSeq int64)
+}
+
+func runScheduledCollisionRegression(t *testing.T, h scheduledCollisionHarness) {
+	t.Helper()
+	ctx := context.Background()
+
+	for _, a := range []ledger.CreateAccountReq{
+		{TenantID: h.tenant, AccountID: "acct_treasury", Name: "Treasury", Currency: "USD", NormalSide: ledger.DebitNormal, EnforceNonNegative: false},
+		{TenantID: h.tenant, AccountID: "acct_wallet", Name: "Wallet", Currency: "USD", NormalSide: ledger.CreditNormal, EnforceNonNegative: true},
+	} {
+		if _, err := h.eng.CreateAccount(ctx, a); err != nil {
+			t.Fatalf("[%s] CreateAccount(%s): %v", h.name, a.AccountID, err)
+		}
+	}
+
+	dueFirst := time.Now().UTC().Add(-2 * time.Minute)
+	if _, err := h.eng.ScheduleEntry(ctx, ledger.ScheduledEntryCommand{
+		TenantID: h.tenant, ScheduleID: "sch_col_first", IdempotencyKey: "idem-sch-col-first",
+		Currency: "USD", EffectiveAt: dueFirst,
+		Legs: []ledger.Leg{
+			{AccountID: "acct_treasury", Direction: ledger.Debit, AmountMinor: 1_000},
+			{AccountID: "acct_wallet", Direction: ledger.Credit, AmountMinor: 1_000},
+		},
+	}); err != nil {
+		t.Fatalf("[%s] ScheduleEntry first: %v", h.name, err)
+	}
+
+	// Guard trigger must reject mutating immutable schedule payload while still pending.
+	h.expectGuardRejectLegs(t, "sch_col_first")
+
+	m0, err := h.eng.MaterializeScheduledEntries(ctx, h.tenant, time.Now().UTC(), 100)
+	if err != nil || m0.Posted != 1 || m0.Failed != 0 {
+		t.Fatalf("[%s] initial sweep: got %+v err=%v", h.name, m0, err)
+	}
+	origStatus, origEntryID, origEntrySeq := h.readScheduleState(t, "sch_col_first")
+	if origStatus != ledger.ScheduleStatusPosted || origEntryID == "" || origEntrySeq != 1 {
+		t.Fatalf("[%s] unexpected posted schedule state: status=%q id=%q seq=%d", h.name, origStatus, origEntryID, origEntrySeq)
+	}
+
+	// Guard trigger must reject resetting a posted schedule back to pending.
+	h.expectGuardRejectReset(t, "sch_col_first")
+
+	// Simulate an out-of-band reset to pending (e.g., partial table restore) and run two sweeps.
+	h.resetToPending(t, "sch_col_first")
+	for sweepIdx := 1; sweepIdx <= 2; sweepIdx++ {
+		m, err := h.eng.MaterializeScheduledEntries(ctx, h.tenant, time.Now().UTC(), 100)
+		if err != nil || m.Posted != 0 || m.Failed != 0 {
+			t.Fatalf("[%s] post-reset sweep %d: expected {0,0} nil, got %+v err=%v", h.name, sweepIdx, m, err)
+		}
+	}
+	balAfterReset, err := h.eng.GetBalance(ctx, h.tenant, "acct_wallet")
+	if err != nil || balAfterReset.PostedNormal != 1_000 || balAfterReset.Available != 1_000 {
+		t.Fatalf("[%s] wallet balance drifted after duplicate sweeps: %+v err=%v", h.name, balAfterReset, err)
+	}
+	reconciledStatus, reconciledID, reconciledSeq := h.readScheduleState(t, "sch_col_first")
+	if reconciledStatus != ledger.ScheduleStatusPosted || reconciledID != origEntryID || reconciledSeq != origEntrySeq {
+		t.Fatalf("[%s] collided schedule was not reconciled cleanly: got (%q,%q,%d) want (%q,%q,%d)",
+			h.name, reconciledStatus, reconciledID, reconciledSeq, ledger.ScheduleStatusPosted, origEntryID, origEntrySeq)
+	}
+	if rec, err := h.eng.VerifyIntegrity(ctx, h.tenant); err != nil || !rec.Verified || rec.HeadSeq != 1 {
+		t.Fatalf("[%s] VerifyIntegrity after duplicate sweeps: rec=%+v err=%v", h.name, rec, err)
+	}
+
+	// Reset again AND add a second legitimately due schedule with a later effective_ns;
+	// sweep MUST reconcile the first without stalling and materialize the second cleanly.
+	h.resetToPending(t, "sch_col_first")
+	dueSecond := time.Now().UTC().Add(-1 * time.Minute)
+	if _, err := h.eng.ScheduleEntry(ctx, ledger.ScheduledEntryCommand{
+		TenantID: h.tenant, ScheduleID: "sch_col_second", IdempotencyKey: "idem-sch-col-second",
+		Currency: "USD", EffectiveAt: dueSecond,
+		Legs: []ledger.Leg{
+			{AccountID: "acct_treasury", Direction: ledger.Debit, AmountMinor: 250},
+			{AccountID: "acct_wallet", Direction: ledger.Credit, AmountMinor: 250},
+		},
+	}); err != nil {
+		t.Fatalf("[%s] ScheduleEntry second: %v", h.name, err)
+	}
+	mNext, err := h.eng.MaterializeScheduledEntries(ctx, h.tenant, time.Now().UTC(), 100)
+	if err != nil || mNext.Posted != 1 || mNext.Failed != 0 {
+		t.Fatalf("[%s] sweep with collided + fresh schedule: expected {1,0} nil, got %+v err=%v", h.name, mNext, err)
+	}
+	mIdle, err := h.eng.MaterializeScheduledEntries(ctx, h.tenant, time.Now().UTC(), 100)
+	if err != nil || mIdle.Posted != 0 || mIdle.Failed != 0 {
+		t.Fatalf("[%s] follow-up idle sweep: expected {0,0} nil, got %+v err=%v", h.name, mIdle, err)
+	}
+	balFinal, err := h.eng.GetBalance(ctx, h.tenant, "acct_wallet")
+	if err != nil || balFinal.PostedNormal != 1_250 || balFinal.Available != 1_250 {
+		t.Fatalf("[%s] expected final wallet balance 1250, got %+v err=%v", h.name, balFinal, err)
+	}
+	if rec, err := h.eng.VerifyIntegrity(ctx, h.tenant); err != nil || !rec.Verified || rec.HeadSeq != 2 {
+		t.Fatalf("[%s] final VerifyIntegrity: rec=%+v err=%v", h.name, rec, err)
+	}
+}
+
+func runConcurrentDisjointHTTPConflictRace(t *testing.T, name string, eng batchScheduleEngine, tenant string) {
+	t.Helper()
+	ctx := context.Background()
+
+	for _, a := range []ledger.CreateAccountReq{
+		{TenantID: tenant, AccountID: "acct_tr_a", Name: "Treasury A", Currency: "USD", NormalSide: ledger.DebitNormal, EnforceNonNegative: false},
+		{TenantID: tenant, AccountID: "acct_wl_a", Name: "Wallet A", Currency: "USD", NormalSide: ledger.CreditNormal, EnforceNonNegative: true},
+		{TenantID: tenant, AccountID: "acct_tr_b", Name: "Treasury B", Currency: "USD", NormalSide: ledger.DebitNormal, EnforceNonNegative: false},
+		{TenantID: tenant, AccountID: "acct_wl_b", Name: "Wallet B", Currency: "USD", NormalSide: ledger.CreditNormal, EnforceNonNegative: true},
+	} {
+		if _, err := eng.CreateAccount(ctx, a); err != nil {
+			t.Fatalf("[%s] CreateAccount(%s): %v", name, a.AccountID, err)
+		}
+	}
+
+	ts := httptest.NewServer(httpapi.NewHandler(eng))
+	defer ts.Close()
+	client := ts.Client()
+
+	runRace := func(endpoint string, trials int, bodyA, bodyB, keyPrefix string) {
+		for trial := 0; trial < trials; trial++ {
+			idemKey := fmt.Sprintf("%s-%02d", keyPrefix, trial)
+			start := make(chan struct{})
+			codes := make([]int, 2)
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			for side := 0; side < 2; side++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					body := bodyA
+					if idx == 1 {
+						body = bodyB
+					}
+					req, err := http.NewRequest(http.MethodPost, ts.URL+endpoint, bytes.NewBufferString(body))
+					if err != nil {
+						errs[idx] = err
+						return
+					}
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Idempotency-Key", idemKey)
+					resp, err := client.Do(req)
+					if err != nil {
+						errs[idx] = err
+						return
+					}
+					_ = resp.Body.Close()
+					codes[idx] = resp.StatusCode
+				}(side)
+			}
+			close(start)
+			wg.Wait()
+			for side := 0; side < 2; side++ {
+				if errs[side] != nil {
+					t.Fatalf("[%s] %s trial %d side %d HTTP err: %v", name, endpoint, trial, side, errs[side])
+				}
+			}
+			created, conflicts := 0, 0
+			for _, code := range codes {
+				switch code {
+				case http.StatusCreated:
+					created++
+				case http.StatusConflict:
+					conflicts++
+				default:
+					t.Fatalf("[%s] %s trial %d unexpected status codes %v (want one 201 and one 409)", name, endpoint, trial, codes)
+				}
+			}
+			if created != 1 || conflicts != 1 {
+				t.Fatalf("[%s] %s trial %d expected (201, 409), got %v", name, endpoint, trial, codes)
+			}
+		}
+	}
+
+	batchA := fmt.Sprintf(`{"tenant_id":%q,"entries":[{"currency":"USD","legs":[{"account_id":"acct_tr_a","direction":"debit","amount_minor":100},{"account_id":"acct_wl_a","direction":"credit","amount_minor":100}]}]}`, tenant)
+	batchB := fmt.Sprintf(`{"tenant_id":%q,"entries":[{"currency":"USD","legs":[{"account_id":"acct_tr_b","direction":"debit","amount_minor":200},{"account_id":"acct_wl_b","direction":"credit","amount_minor":200}]}]}`, tenant)
+	runRace("/v1/batches", 40, batchA, batchB, "race-batch")
+
+	xferA := fmt.Sprintf(`{"tenant_id":%q,"currency":"USD","legs":[{"account_id":"acct_tr_a","direction":"debit","amount_minor":150},{"account_id":"acct_wl_a","direction":"credit","amount_minor":150}]}`, tenant)
+	xferB := fmt.Sprintf(`{"tenant_id":%q,"currency":"USD","legs":[{"account_id":"acct_tr_b","direction":"debit","amount_minor":250},{"account_id":"acct_wl_b","direction":"credit","amount_minor":250}]}`, tenant)
+	runRace("/v1/transfers", 20, xferA, xferB, "race-xfer")
+
+	rec, err := eng.VerifyIntegrity(ctx, tenant)
+	if err != nil || !rec.Verified || rec.HeadSeq != 60 {
+		t.Fatalf("[%s] VerifyIntegrity after HTTP conflict races: rec=%+v err=%v", name, rec, err)
+	}
+}
+
+func TestScheduledCollisionAtomicityAndConcurrentDisjointConflicts(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. SQLite WAL
+	sqPath := filepath.Join(t.TempDir(), "sched_collision.db")
+	sq, err := sqlite.Open(ctx, sqPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer sq.Close()
+
+	runScheduledCollisionRegression(t, scheduledCollisionHarness{
+		name:   "sqlite",
+		eng:    sq,
+		tenant: "t_col_sq",
+		expectGuardRejectReset: func(t *testing.T, scheduleID string) {
+			if _, err := sq.DB().ExecContext(ctx, `UPDATE scheduled_entries SET status = 'pending' WHERE tenant_id = 't_col_sq' AND schedule_id = ?`, scheduleID); err == nil {
+				t.Fatalf("[sqlite] expected guard trigger to block resetting posted schedule to pending")
+			}
+		},
+		expectGuardRejectLegs: func(t *testing.T, scheduleID string) {
+			if _, err := sq.DB().ExecContext(ctx, `UPDATE scheduled_entries SET legs_json = '[]' WHERE tenant_id = 't_col_sq' AND schedule_id = ?`, scheduleID); err == nil {
+				t.Fatalf("[sqlite] expected guard trigger to block mutating schedule legs_json")
+			}
+		},
+		resetToPending: func(t *testing.T, scheduleID string) {
+			if _, err := sq.DB().ExecContext(ctx, `
+				DROP TRIGGER trg_scheduled_entries_guard_update;
+				UPDATE scheduled_entries SET status = 'pending', posted_entry_id = '', posted_entry_seq = 0
+				WHERE tenant_id = 't_col_sq' AND schedule_id = ?;
+			`, scheduleID); err != nil {
+				t.Fatalf("[sqlite] resetToPending: %v", err)
+			}
+			if err := sq.Migrate(ctx); err != nil {
+				t.Fatalf("[sqlite] restore guard trigger via Migrate: %v", err)
+			}
+		},
+		readScheduleState: func(t *testing.T, scheduleID string) (string, string, int64) {
+			var st, pid string
+			var pseq int64
+			if err := sq.DB().QueryRowContext(ctx,
+				`SELECT status, posted_entry_id, posted_entry_seq FROM scheduled_entries WHERE tenant_id = 't_col_sq' AND schedule_id = ?`,
+				scheduleID,
+			).Scan(&st, &pid, &pseq); err != nil {
+				t.Fatalf("[sqlite] readScheduleState: %v", err)
+			}
+			return st, pid, pseq
+		},
+	})
+	runConcurrentDisjointHTTPConflictRace(t, "sqlite", sq, "t_race_sq")
+
+	// 2. testpgsim
+	sim := testpgsim.NewPool(testpgsim.Options{EnforceByteLockOrder: true, Inject40001EveryN: 7})
+	defer sim.Close()
+	pgSim := postgres.NewWithPool(sim)
+	if err := pgSim.Migrate(ctx); err != nil {
+		t.Fatalf("pgSim.Migrate: %v", err)
+	}
+	runScheduledCollisionRegression(t, scheduledCollisionHarness{
+		name:   "testpgsim",
+		eng:    pgSim,
+		tenant: "t_col_sim",
+		expectGuardRejectReset: func(t *testing.T, scheduleID string) {
+			if _, err := sim.Exec(ctx, `UPDATE scheduled_entries SET status = $1 WHERE tenant_id = $2 AND schedule_id = $3`, "pending", "t_col_sim", scheduleID); err == nil {
+				t.Fatalf("[testpgsim] expected guard trigger to block resetting posted schedule to pending")
+			}
+		},
+		expectGuardRejectLegs: func(t *testing.T, scheduleID string) {
+			if _, err := sim.Exec(ctx, `UPDATE scheduled_entries SET legs_json = $1 WHERE tenant_id = $2 AND schedule_id = $3`, "[]", "t_col_sim", scheduleID); err == nil {
+				t.Fatalf("[testpgsim] expected guard trigger to block mutating schedule legs_json")
+			}
+		},
+		resetToPending: func(t *testing.T, scheduleID string) {
+			sim.SetTriggersEnabled(false)
+			_, err := sim.Exec(ctx,
+				`UPDATE scheduled_entries SET status = $1, posted_entry_id = $2, posted_entry_seq = $3 WHERE tenant_id = $4 AND schedule_id = $5`,
+				"pending", "", int64(0), "t_col_sim", scheduleID,
+			)
+			sim.SetTriggersEnabled(true)
+			if err != nil {
+				t.Fatalf("[testpgsim] resetToPending: %v", err)
+			}
+		},
+		readScheduleState: func(t *testing.T, scheduleID string) (string, string, int64) {
+			var origIdem, currency, legsJSON, metaJSON, status, postedID, failReason string
+			var effNs, postedSeq, createdNs, updatedNs int64
+			if err := sim.QueryRow(ctx,
+				`SELECT idempotency_key, currency, legs_json, metadata_json, effective_ns, status,
+				        posted_entry_id, posted_entry_seq, failure_reason, created_ns, updated_ns
+				 FROM scheduled_entries WHERE tenant_id = $1 AND schedule_id = $2`,
+				"t_col_sim", scheduleID,
+			).Scan(&origIdem, &currency, &legsJSON, &metaJSON, &effNs, &status, &postedID, &postedSeq, &failReason, &createdNs, &updatedNs); err != nil {
+				t.Fatalf("[testpgsim] readScheduleState: %v", err)
+			}
+			return status, postedID, postedSeq
+		},
+	})
+	runConcurrentDisjointHTTPConflictRace(t, "testpgsim", pgSim, "t_race_sim")
+
+	// 3. Live PostgreSQL when DATABASE_URL is configured.
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		live, err := postgres.Open(ctx, dsn)
+		if err != nil {
+			t.Fatalf("postgres.Open live: %v", err)
+		}
+		defer live.Close()
+
+		colTenant := fmt.Sprintf("t_col_live_%d", time.Now().UnixNano())
+		runScheduledCollisionRegression(t, scheduledCollisionHarness{
+			name:   "live-postgres",
+			eng:    live,
+			tenant: colTenant,
+			expectGuardRejectReset: func(t *testing.T, scheduleID string) {
+				if _, err := live.Pool().Exec(ctx, `UPDATE scheduled_entries SET status = 'pending' WHERE tenant_id = $1 AND schedule_id = $2`, colTenant, scheduleID); err == nil {
+					t.Fatalf("[live-postgres] expected guard trigger to block resetting posted schedule to pending")
+				}
+			},
+			expectGuardRejectLegs: func(t *testing.T, scheduleID string) {
+				if _, err := live.Pool().Exec(ctx, `UPDATE scheduled_entries SET legs_json = '[]' WHERE tenant_id = $1 AND schedule_id = $2`, colTenant, scheduleID); err == nil {
+					t.Fatalf("[live-postgres] expected guard trigger to block mutating schedule legs_json")
+				}
+			},
+			resetToPending: func(t *testing.T, scheduleID string) {
+				// Perform the out-of-band reset atomically inside one transaction so the guard trigger
+				// is never left disabled even on abort.
+				tx, err := live.Pool().BeginTx(ctx, pgx.TxOptions{})
+				if err != nil {
+					t.Fatalf("[live-postgres] BeginTx resetToPending: %v", err)
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+				if _, err := tx.Exec(ctx, `ALTER TABLE scheduled_entries DISABLE TRIGGER trg_scheduled_entries_guard_update`); err != nil {
+					t.Fatalf("[live-postgres] disable trigger: %v", err)
+				}
+				if _, err := tx.Exec(ctx,
+					`UPDATE scheduled_entries SET status = 'pending', posted_entry_id = '', posted_entry_seq = 0 WHERE tenant_id = $1 AND schedule_id = $2`,
+					colTenant, scheduleID,
+				); err != nil {
+					t.Fatalf("[live-postgres] reset status: %v", err)
+				}
+				if _, err := tx.Exec(ctx, `ALTER TABLE scheduled_entries ENABLE TRIGGER trg_scheduled_entries_guard_update`); err != nil {
+					t.Fatalf("[live-postgres] enable trigger: %v", err)
+				}
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatalf("[live-postgres] commit resetToPending: %v", err)
+				}
+			},
+			readScheduleState: func(t *testing.T, scheduleID string) (string, string, int64) {
+				var st, pid string
+				var pseq int64
+				if err := live.Pool().QueryRow(ctx,
+					`SELECT status, posted_entry_id, posted_entry_seq FROM scheduled_entries WHERE tenant_id = $1 AND schedule_id = $2`,
+					colTenant, scheduleID,
+				).Scan(&st, &pid, &pseq); err != nil {
+					t.Fatalf("[live-postgres] readScheduleState: %v", err)
+				}
+				return st, pid, pseq
+			},
+		})
+
+		raceTenant := fmt.Sprintf("t_race_live_%d", time.Now().UnixNano())
+		runConcurrentDisjointHTTPConflictRace(t, "live-postgres", live, raceTenant)
 	}
 }

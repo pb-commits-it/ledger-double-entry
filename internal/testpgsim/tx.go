@@ -221,7 +221,11 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 	case strings.HasPrefix(norm, "update scheduled_entries set status = $1, posted_entry_id = $2, posted_entry_seq = $3, updated_ns = $4"):
 		k := key2(args[4].(string), args[5].(string))
 		sr := t.working.scheduled[k]
-		sr.status = args[0].(string)
+		newStatus := args[0].(string)
+		if t.working.triggersEnabled && (sr.status != "pending" || (newStatus != "posted" && newStatus != "failed" && newStatus != "canceled")) {
+			return pgconn.CommandTag{}, pgImmutableViolation("scheduled_entries allows only pending -> posted|failed|canceled with immutable payload")
+		}
+		sr.status = newStatus
 		sr.postedEntryID = args[1].(string)
 		sr.postedEntrySeq = args[2].(int64)
 		sr.updatedNs = args[3].(int64)
@@ -231,7 +235,11 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 	case strings.HasPrefix(norm, "update scheduled_entries set status = $1, failure_reason = $2, updated_ns = $3"):
 		k := key2(args[3].(string), args[4].(string))
 		sr := t.working.scheduled[k]
-		sr.status = args[0].(string)
+		newStatus := args[0].(string)
+		if t.working.triggersEnabled && (sr.status != "pending" || (newStatus != "posted" && newStatus != "failed" && newStatus != "canceled")) {
+			return pgconn.CommandTag{}, pgImmutableViolation("scheduled_entries allows only pending -> posted|failed|canceled with immutable payload")
+		}
+		sr.status = newStatus
 		sr.failureReason = args[1].(string)
 		sr.updatedNs = args[2].(int64)
 		t.working.scheduled[k] = sr
@@ -240,10 +248,20 @@ func (t *simTx) Exec(ctx context.Context, sqlStr string, args ...any) (pgconn.Co
 	case strings.HasPrefix(norm, "update scheduled_entries set status = $1, updated_ns = $2"):
 		k := key2(args[2].(string), args[3].(string))
 		sr := t.working.scheduled[k]
-		sr.status = args[0].(string)
+		newStatus := args[0].(string)
+		if t.working.triggersEnabled && (sr.status != "pending" || (newStatus != "posted" && newStatus != "failed" && newStatus != "canceled")) {
+			return pgconn.CommandTag{}, pgImmutableViolation("scheduled_entries allows only pending -> posted|failed|canceled with immutable payload")
+		}
+		sr.status = newStatus
 		sr.updatedNs = args[1].(int64)
 		t.working.scheduled[k] = sr
 		return pgconn.NewCommandTag("UPDATE 1"), nil
+
+	case strings.HasPrefix(norm, "update scheduled_entries"):
+		if t.working.triggersEnabled {
+			return pgconn.CommandTag{}, pgImmutableViolation("scheduled_entries allows only pending -> posted|failed|canceled with immutable payload")
+		}
+		return t.execTamperOnly(norm, args)
 
 	case strings.HasPrefix(norm, "update tenant_heads set last_seq"):
 		tID := args[2].(string)

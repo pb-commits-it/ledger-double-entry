@@ -104,6 +104,18 @@ func runVerifyProof(args []string) int {
 		return 1
 	}
 
+	if err := ledger.ValidateNoDuplicateJSONKeys(raw); err != nil {
+		res := ledger.ProofVerificationResult{
+			Verified:       false,
+			SelfConsistent: false,
+			Anchored:       false,
+			Status:         "INVALID",
+			Error:          fmt.Sprintf("invalid proof JSON: %v", err),
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(res)
+		return 1
+	}
+
 	var bundle ledger.AuditProofBundle
 	if err := json.Unmarshal(raw, &bundle); err != nil {
 		res := ledger.ProofVerificationResult{

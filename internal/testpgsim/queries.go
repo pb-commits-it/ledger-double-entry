@@ -332,6 +332,15 @@ func (t *simTx) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Ro
 	}
 	norm := normalizeSQL(sqlStr)
 	switch {
+	case strings.HasPrefix(norm, "select entry_id, seq from journal_entries where tenant_id = $1"):
+		tID, idem, entryID := args[0].(string), args[1].(string), args[2].(string)
+		for _, e := range t.working.entries[tID] {
+			if e.idemKey == idem || e.entryID == entryID {
+				return &simRow{vals: []any{e.entryID, e.seq}}
+			}
+		}
+		return &simRow{err: pgx.ErrNoRows}
+
 	case strings.HasPrefix(norm, "select committed_ns from journal_entries where tenant_id = $1 and seq = $2"):
 		tID, seq := args[0].(string), args[1].(int64)
 		for _, e := range t.working.entries[tID] {
@@ -472,6 +481,9 @@ func (t *simTx) QueryRow(ctx context.Context, sqlStr string, args ...any) pgx.Ro
 		}
 		if strings.Contains(norm, "select currency, legs_json, metadata_json, effective_ns, status") {
 			return &simRow{vals: []any{sr.currency, sr.legsJSON, sr.metadataJSON, sr.effectiveNs, sr.status}}
+		}
+		if strings.HasPrefix(norm, "select status from scheduled_entries") {
+			return &simRow{vals: []any{sr.status}}
 		}
 		return &simRow{vals: []any{
 			sr.idemKey, sr.currency, sr.legsJSON, sr.metadataJSON, sr.effectiveNs, sr.status,

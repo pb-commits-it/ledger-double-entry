@@ -10,8 +10,12 @@ import (
 
 func (t *simTx) execInsertJournal(args []any) (pgconn.CommandTag, error) {
 	tID := args[0].(string)
+	entryID := args[2].(string)
 	idem := args[4].(string)
 	for _, existing := range t.working.entries[tID] {
+		if existing.entryID == entryID {
+			return pgconn.CommandTag{}, pgUniqueViolation("journal_entries_tenant_id_entry_id_key")
+		}
 		if existing.idemKey == idem {
 			return pgconn.CommandTag{}, pgUniqueViolation("journal_entries_tenant_id_idempotency_key_key")
 		}
@@ -19,7 +23,7 @@ func (t *simTx) execInsertJournal(args []any) (pgconn.CommandTag, error) {
 	prev := append([]byte(nil), args[9].([]byte)...)
 	curr := append([]byte(nil), args[10].([]byte)...)
 	t.working.entries[tID] = append(t.working.entries[tID], journalRec{
-		tenantID: tID, seq: args[1].(int64), entryID: args[2].(string),
+		tenantID: tID, seq: args[1].(int64), entryID: entryID,
 		entryType: args[3].(string), idemKey: idem, holdID: args[5].(string),
 		currency: args[6].(string), metadataJSON: args[7].(string),
 		committedNs: args[8].(int64), prevHash: prev, entryHash: curr,
@@ -232,6 +236,29 @@ func (t *simTx) execTamperOnly(norm string, args []any) (pgconn.CommandTag, erro
 		t.working.entries[tID] = slices.DeleteFunc(t.working.entries[tID], func(e journalRec) bool { return e.seq == seq })
 		t.working.postings[tID] = slices.DeleteFunc(t.working.postings[tID], func(p postingRec) bool { return p.entrySeq == seq })
 		return pgconn.NewCommandTag("DELETE 1"), nil
+	}
+	if strings.HasPrefix(norm, "update scheduled_entries set status = $1, posted_entry_id = $2, posted_entry_seq = $3 where tenant_id = $4 and schedule_id = $5") {
+		k := key2(args[3].(string), args[4].(string))
+		sr := t.working.scheduled[k]
+		sr.status = args[0].(string)
+		sr.postedEntryID = args[1].(string)
+		sr.postedEntrySeq = args[2].(int64)
+		t.working.scheduled[k] = sr
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	}
+	if strings.HasPrefix(norm, "update scheduled_entries set status = $1 where tenant_id = $2 and schedule_id = $3") {
+		k := key2(args[1].(string), args[2].(string))
+		sr := t.working.scheduled[k]
+		sr.status = args[0].(string)
+		t.working.scheduled[k] = sr
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	}
+	if strings.HasPrefix(norm, "update scheduled_entries set legs_json = $1 where tenant_id = $2 and schedule_id = $3") {
+		k := key2(args[1].(string), args[2].(string))
+		sr := t.working.scheduled[k]
+		sr.legsJSON = args[0].(string)
+		t.working.scheduled[k] = sr
+		return pgconn.NewCommandTag("UPDATE 1"), nil
 	}
 	return pgconn.CommandTag{}, fmt.Errorf("unsupported tamper SQL: %s", norm)
 }

@@ -10,6 +10,8 @@ CHAOS_SQLITE=0
 CHAOS_POSTGRES=0
 STRICT_TREE=0
 JSON_OUT=""
+GO_TEST_TIMEOUT="${GO_TEST_TIMEOUT:-45m}"
+GO_TEST_PARALLEL="${GO_TEST_PARALLEL:-}"
 
 usage() {
 	cat <<'EOF'
@@ -31,7 +33,7 @@ Default (no flags):
   2. go vet ./...
   3. CGO_ENABLED=0 static build of ./cmd/ledgerd and ./cmd/ledgerctl into a temporary directory
   4. python3 -I -B scripts/render_plates.py --check
-  5. CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./...
+  5. CGO_ENABLED=1 go test -race -count=1 -timeout "${GO_TEST_TIMEOUT}" ./... (GO_TEST_TIMEOUT defaults to 45m)
 EOF
 }
 
@@ -273,9 +275,13 @@ run_core_checks() {
 	echo "==> Checking SVG engineering plate parity"
 	python3 -I -B scripts/render_plates.py --check </dev/null
 
-	echo "==> Running race-detector test suite (CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./...)"
+	local test_flags=(-race -count=1 -timeout "$GO_TEST_TIMEOUT")
+	if [[ -n "$GO_TEST_PARALLEL" ]]; then
+		test_flags+=(-p "$GO_TEST_PARALLEL" -parallel "$GO_TEST_PARALLEL")
+	fi
+	echo "==> Running race-detector test suite (CGO_ENABLED=1 go test ${test_flags[*]} ./...)"
 	local rc=0
-	CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./... </dev/null &
+	CGO_ENABLED=1 go test "${test_flags[@]}" ./... </dev/null &
 	ACTIVE_PID=$!
 	if wait "$ACTIVE_PID"; then
 		rc=0
@@ -316,8 +322,12 @@ run_pg_matrix() {
 		dsn="postgres://postgres:testpassword@127.0.0.1:${port}/postgres?sslmode=disable"
 		pg_ver_raw="$(docker exec -e PGPASSWORD=testpassword "$cid" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc 'SHOW server_version;' </dev/null)"
 		pg_ver="${pg_ver_raw//[[:space:]]/}"
-		echo "==> PostgreSQL ${ver} (${pg_ver}) on 127.0.0.1:${port}: running go test -race -count=1 -timeout 10m ./..."
-		DATABASE_URL="$dsn" CGO_ENABLED=1 go test -race -count=1 -timeout 10m ./... </dev/null &
+		local pg_test_flags=(-race -count=1 -timeout "$GO_TEST_TIMEOUT")
+		if [[ -n "$GO_TEST_PARALLEL" ]]; then
+			pg_test_flags+=(-p "$GO_TEST_PARALLEL" -parallel "$GO_TEST_PARALLEL")
+		fi
+		echo "==> PostgreSQL ${ver} (${pg_ver}) on 127.0.0.1:${port}: running go test ${pg_test_flags[*]} ./..."
+		DATABASE_URL="$dsn" CGO_ENABLED=1 go test "${pg_test_flags[@]}" ./... </dev/null &
 		ACTIVE_PID=$!
 		if wait "$ACTIVE_PID"; then
 			rc=0

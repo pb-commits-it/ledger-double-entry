@@ -258,4 +258,32 @@ DROP TRIGGER IF EXISTS trg_outbox_events_no_truncate ON outbox_events;
 CREATE TRIGGER trg_outbox_events_no_truncate
 BEFORE TRUNCATE ON outbox_events
 FOR EACH STATEMENT EXECUTE FUNCTION ledger_prevent_mutation();
+
+CREATE OR REPLACE FUNCTION ledger_guard_scheduled_entry_update()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF OLD.status <> 'pending'
+        OR NEW.status NOT IN ('posted', 'failed', 'canceled')
+        OR NEW.tenant_id <> OLD.tenant_id
+        OR NEW.schedule_id <> OLD.schedule_id
+        OR NEW.idempotency_key <> OLD.idempotency_key
+        OR NEW.currency <> OLD.currency
+        OR NEW.legs_json <> OLD.legs_json
+        OR NEW.metadata_json <> OLD.metadata_json
+        OR NEW.effective_ns <> OLD.effective_ns
+        OR NEW.created_ns <> OLD.created_ns
+    THEN
+        RAISE EXCEPTION 'ledger: scheduled_entries allows only pending -> posted|failed|canceled with immutable payload'
+            USING ERRCODE = '23000';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_scheduled_entries_guard_update ON scheduled_entries;
+CREATE TRIGGER trg_scheduled_entries_guard_update
+BEFORE UPDATE ON scheduled_entries
+FOR EACH ROW EXECUTE FUNCTION ledger_guard_scheduled_entry_update();
 `

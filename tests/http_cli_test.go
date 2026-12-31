@@ -291,6 +291,78 @@ func TestHTTPAndCLISuite(t *testing.T) {
 		t.Fatalf("expected exit 1 INVALID on tampered proof, got rc=%d out=%s", rc, outStr)
 	}
 
+	// Genuine effective-dated proof (seq=4 materialized scheduled entry) verifies with --expect-root.
+	proof4Bytes, err := os.ReadFile(proof4Path)
+	if err != nil {
+		t.Fatalf("read proof4: %v", err)
+	}
+	var p4 ledger.AuditProofBundle
+	if err := json.Unmarshal(proof4Bytes, &p4); err != nil || p4.Entry.EffectiveAt == nil {
+		t.Fatalf("expected proof4 to have effective_at, got p4=%+v err=%v", p4, err)
+	}
+	if rc, outStr, errStr := runCTL(proof4Bytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 0 || !strings.Contains(outStr, `"status":"ANCHORED"`) {
+		t.Fatalf("expected genuine proof4 ANCHORED exit 0, got rc=%d out=%s err=%s", rc, outStr, errStr)
+	}
+
+	// Forging entry.committed_at MUST exit 1 INVALID (never ANCHORED).
+	forgedCommitted := p4
+	forgedCommitted.Entry.CommittedAt = time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC)
+	forgedCommittedBytes, _ := json.MarshalIndent(forgedCommitted, "", "  ")
+	if rc, outStr, _ := runCTL(forgedCommittedBytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 1 || !strings.Contains(outStr, `"status":"INVALID"`) || strings.Contains(outStr, `"status":"ANCHORED"`) {
+		t.Fatalf("expected exit 1 INVALID on forged committed_at, got rc=%d out=%s", rc, outStr)
+	}
+
+	// Forging entry.effective_at MUST exit 1 INVALID (never ANCHORED).
+	forgedEff := p4
+	badEff := time.Date(1999, 12, 31, 0, 0, 0, 0, time.UTC)
+	forgedEff.Entry.EffectiveAt = &badEff
+	forgedEffBytes, _ := json.MarshalIndent(forgedEff, "", "  ")
+	if rc, outStr, _ := runCTL(forgedEffBytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 1 || !strings.Contains(outStr, `"status":"INVALID"`) || strings.Contains(outStr, `"status":"ANCHORED"`) {
+		t.Fatalf("expected exit 1 INVALID on forged effective_at, got rc=%d out=%s", rc, outStr)
+	}
+
+	// Stripping entry.effective_at from an effective-dated proof MUST exit 1 INVALID.
+	strippedEff := p4
+	strippedEff.Entry.EffectiveAt = nil
+	strippedEffBytes, _ := json.MarshalIndent(strippedEff, "", "  ")
+	if rc, outStr, _ := runCTL(strippedEffBytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 1 || !strings.Contains(outStr, `"status":"INVALID"`) {
+		t.Fatalf("expected exit 1 INVALID on stripped effective_at, got rc=%d out=%s", rc, outStr)
+	}
+
+	// Injecting spurious entry.effective_at onto a non-effective-dated proof (seq=2) MUST exit 1 INVALID.
+	spuriousEff := p2
+	spuriousEff.Entry.EffectiveAt = &badEff
+	spuriousEffBytes, _ := json.MarshalIndent(spuriousEff, "", "  ")
+	if rc, outStr, _ := runCTL(spuriousEffBytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 1 || !strings.Contains(outStr, `"status":"INVALID"`) {
+		t.Fatalf("expected exit 1 INVALID on spurious effective_at, got rc=%d out=%s", rc, outStr)
+	}
+
+	// Duplicate JSON keys (forged first, genuine second) MUST exit 1 INVALID.
+	dupCommittedBytes := bytes.Replace(
+		proof4Bytes,
+		[]byte(`"committed_at":`),
+		[]byte(`"committed_at": "2031-01-01T00:00:00Z", "committed_at":`),
+		1,
+	)
+	if bytes.Equal(dupCommittedBytes, proof4Bytes) {
+		t.Fatalf("expected committed_at replacement to mutate proof4Bytes")
+	}
+	if rc, outStr, _ := runCTL(dupCommittedBytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 1 || !strings.Contains(outStr, `"status":"INVALID"`) {
+		t.Fatalf("expected exit 1 INVALID on duplicate committed_at key, got rc=%d out=%s", rc, outStr)
+	}
+	dupMetaBytes := bytes.Replace(
+		proof4Bytes,
+		[]byte(`"_effective_at":`),
+		[]byte(`"_effective_at": "1999-12-31T00:00:00Z", "_effective_at":`),
+		1,
+	)
+	if bytes.Equal(dupMetaBytes, proof4Bytes) {
+		t.Fatalf("expected _effective_at replacement to mutate proof4Bytes")
+	}
+	if rc, outStr, _ := runCTL(dupMetaBytes, "verify-proof", "--file", "-", "--expect-root", cliReceipt.MerkleRoot); rc != 1 || !strings.Contains(outStr, `"status":"INVALID"`) {
+		t.Fatalf("expected exit 1 INVALID on duplicate _effective_at metadata key, got rc=%d out=%s", rc, outStr)
+	}
+
 	// CLI outbox read (json & table) + outbox ack + trial-balance --as-of-seq --format table + version.
 	if rc, outStr, errStr := runCTL(nil, "outbox", "read", "--driver", "sqlite", "--dsn", dbPath, "--tenant", "t_http", "--limit", "5"); rc != 0 || !strings.Contains(outStr, `"events":[`) {
 		t.Fatalf("outbox read json failed: rc=%d out=%s err=%s", rc, outStr, errStr)

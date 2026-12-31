@@ -13,6 +13,8 @@ import (
 
 var _ ledger.ScheduleEngine = (*Store)(nil)
 
+var errScheduleAlreadyPosted = errors.New("scheduled entry already posted")
+
 func checkIdempotentScheduleSQLite(ctx context.Context, q rowQuerier, tenantID, idemKey string, reqHash [32]byte) (ledger.ScheduledEntry, bool, error) {
 	var storedHash []byte
 	var respJSON string
@@ -206,6 +208,32 @@ func (s *Store) MaterializeScheduledEntries(ctx context.Context, tenantID string
 				return nil
 			}
 
+			// Reconcile out-of-band status resets before validating funds or mutating balances.
+			schedIdemKey := ledger.ScheduleIdemPrefix + c.scheduleID
+			schedEntryID := ledger.DeterministicID("jrn", c.tenantID, schedIdemKey)
+			var existingEntryID string
+			var existingSeq int64
+			err = conn.QueryRowContext(ctx,
+				`SELECT entry_id, seq FROM journal_entries
+				 WHERE tenant_id = ? AND (idempotency_key = ? OR entry_id = ?)`,
+				c.tenantID, schedIdemKey, schedEntryID,
+			).Scan(&existingEntryID, &existingSeq)
+			if err == nil {
+				nowNs := time.Now().UTC().UnixNano()
+				if _, err := conn.ExecContext(ctx,
+					`UPDATE scheduled_entries SET status = ?, posted_entry_id = ?, posted_entry_seq = ?, updated_ns = ?
+					 WHERE tenant_id = ? AND schedule_id = ?`,
+					ledger.ScheduleStatusPosted, existingEntryID, existingSeq, nowNs, c.tenantID, c.scheduleID,
+				); err != nil {
+					return err
+				}
+				outcome = "skipped"
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+
 			var legs []ledger.Leg
 			if err := json.Unmarshal([]byte(legsJSON), &legs); err != nil {
 				return err
@@ -276,12 +304,11 @@ func (s *Store) MaterializeScheduledEntries(ctx context.Context, tenantID string
 			}
 			entry, err := appendJournalEntryCoreSQLite(
 				ctx, conn, c.tenantID, ledger.EntryTransfer,
-				ledger.ScheduleIdemPrefix+c.scheduleID, "", currency, legs, entryMeta,
+				schedIdemKey, "", currency, legs, entryMeta,
 			)
 			if err != nil {
 				if isUniqueViolation(err) {
-					outcome = "skipped"
-					return nil
+					return errScheduleAlreadyPosted
 				}
 				return err
 			}
@@ -312,6 +339,10 @@ func (s *Store) MaterializeScheduledEntries(ctx context.Context, tenantID string
 			return nil
 		})
 		s.writeMu.Unlock()
+		if errors.Is(err, errScheduleAlreadyPosted) {
+			err = s.reconcileCollidedScheduleSQLite(ctx, c.tenantID, c.scheduleID)
+			outcome = "skipped"
+		}
 		if err != nil {
 			return res, err
 		}
@@ -323,6 +354,46 @@ func (s *Store) MaterializeScheduledEntries(ctx context.Context, tenantID string
 		}
 	}
 	return res, nil
+}
+
+func (s *Store) reconcileCollidedScheduleSQLite(ctx context.Context, tenantID, scheduleID string) error {
+	schedIdemKey := ledger.ScheduleIdemPrefix + scheduleID
+	schedEntryID := ledger.DeterministicID("jrn", tenantID, schedIdemKey)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var status string
+		err := conn.QueryRowContext(ctx,
+			`SELECT status FROM scheduled_entries WHERE tenant_id = ? AND schedule_id = ?`,
+			tenantID, scheduleID,
+		).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && status != ledger.ScheduleStatusPending) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var existingEntryID string
+		var existingSeq int64
+		err = conn.QueryRowContext(ctx,
+			`SELECT entry_id, seq FROM journal_entries
+			 WHERE tenant_id = ? AND (idempotency_key = ? OR entry_id = ?)`,
+			tenantID, schedIdemKey, schedEntryID,
+		).Scan(&existingEntryID, &existingSeq)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		nowNs := time.Now().UTC().UnixNano()
+		_, err = conn.ExecContext(ctx,
+			`UPDATE scheduled_entries SET status = ?, posted_entry_id = ?, posted_entry_seq = ?, updated_ns = ?
+			 WHERE tenant_id = ? AND schedule_id = ?`,
+			ledger.ScheduleStatusPosted, existingEntryID, existingSeq, nowNs, tenantID, scheduleID,
+		)
+		return err
+	})
 }
 
 func markScheduleFailedSQLite(ctx context.Context, conn *sql.Conn, tenantID, scheduleID, reason string, outcome *string) error {

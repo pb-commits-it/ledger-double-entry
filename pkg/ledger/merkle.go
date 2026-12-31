@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"math/bits"
 	"strings"
+	"time"
 )
 
 const AuditProofVersion = "v1"
@@ -332,18 +333,92 @@ func VerifyMerkleConsistencyProof(first, second uint64, firstRoot, secondRoot [3
 	return nil
 }
 
-func decodeJSONUseNumber(raw []byte) (any, error) {
+const maxStrictJSONDepth = 128
+
+// ValidateNoDuplicateJSONKeys verifies that raw is a single valid JSON value with no duplicate
+// object keys at any nesting depth, preventing first-wins vs last-wins parser discrepancies.
+func ValidateNoDuplicateJSONKeys(raw []byte) error {
+	_, err := decodeJSONStrictNoDupKeys(raw)
+	return err
+}
+
+func decodeJSONStrictNoDupKeys(raw []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	var val any
-	if err := dec.Decode(&val); err != nil {
+	val, err := parseStrictJSONValue(dec, 0)
+	if err != nil {
 		return nil, err
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("trailing JSON tokens")
 	}
 	return val, nil
+}
+
+func parseStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > maxStrictJSONDepth {
+		return nil, fmt.Errorf("JSON nesting depth exceeds limit")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch d := tok.(type) {
+	case json.Delim:
+		switch d {
+		case '{':
+			obj := make(map[string]any)
+			for dec.More() {
+				kTok, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, ok := kTok.(string)
+				if !ok {
+					return nil, fmt.Errorf("expected JSON object key string")
+				}
+				if _, dup := obj[key]; dup {
+					return nil, fmt.Errorf("duplicate JSON object key %q", key)
+				}
+				v, err := parseStrictJSONValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				obj[key] = v
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+				return nil, fmt.Errorf("expected closing object delimiter")
+			}
+			return obj, nil
+		case '[':
+			arr := make([]any, 0)
+			for dec.More() {
+				v, err := parseStrictJSONValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, v)
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+				return nil, fmt.Errorf("expected closing array delimiter")
+			}
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("unexpected JSON delimiter %q", d)
+		}
+	case nil, bool, string, json.Number:
+		return d, nil
+	default:
+		return nil, fmt.Errorf("unexpected JSON token type %T", tok)
+	}
 }
 
 func jsonValuesEqual(a, b any) bool {
@@ -421,13 +496,31 @@ func VerifyAuditProof(bundle AuditProofBundle) error {
 		return fmt.Errorf("%w: invalid merkle_root", ErrIntegrityViolation)
 	}
 
+	if bundle.Entry.CommittedAt.IsZero() || !bundle.Entry.CommittedAt.Equal(time.Unix(0, bundle.EntryCommittedNs).UTC()) {
+		return fmt.Errorf("%w: entry committed_at disagrees with entry_committed_ns", ErrIntegrityViolation)
+	}
+
 	metaBytes := []byte(bundle.EntryMetadataJSON)
+	valCanon, errB := decodeJSONStrictNoDupKeys(metaBytes)
+	if errB != nil {
+		return fmt.Errorf("%w: invalid entry_metadata_json", ErrIntegrityViolation)
+	}
 	if len(bytes.TrimSpace(bundle.Entry.MetadataJSON)) > 0 {
-		valEntry, errA := decodeJSONUseNumber(bundle.Entry.MetadataJSON)
-		valCanon, errB := decodeJSONUseNumber(metaBytes)
-		if errA != nil || errB != nil || !jsonValuesEqual(valEntry, valCanon) {
+		valEntry, errA := decodeJSONStrictNoDupKeys(bundle.Entry.MetadataJSON)
+		if errA != nil || !jsonValuesEqual(valEntry, valCanon) {
 			return fmt.Errorf("%w: entry metadata disagrees with entry_metadata_json", ErrIntegrityViolation)
 		}
+	} else if m, ok := valCanon.(map[string]any); !ok || len(m) > 0 {
+		return fmt.Errorf("%w: entry metadata missing for non-empty entry_metadata_json", ErrIntegrityViolation)
+	}
+
+	effNs, hasEff, effErr := ParseEffectiveAtMetadata(metaBytes)
+	if hasEff && effErr == nil {
+		if bundle.Entry.EffectiveAt == nil || bundle.Entry.EffectiveAt.IsZero() || !bundle.Entry.EffectiveAt.Equal(time.Unix(0, effNs).UTC()) {
+			return fmt.Errorf("%w: entry effective_at disagrees with hash-committed _effective_at metadata", ErrIntegrityViolation)
+		}
+	} else if bundle.Entry.EffectiveAt != nil {
+		return fmt.Errorf("%w: entry effective_at present without matching hash-committed _effective_at metadata", ErrIntegrityViolation)
 	}
 
 	recomputed := ComputeEntryHash(

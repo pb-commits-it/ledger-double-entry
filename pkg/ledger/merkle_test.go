@@ -325,3 +325,175 @@ func TestMerkleTamperLengthAnchoringAndPrettyPrintJQSafety(t *testing.T) {
 		t.Fatalf("expected entry seq=8 with ExpectRoot to be ANCHORED, got %+v err=%v", resRootCovered, err)
 	}
 }
+
+func TestVerifyAuditProofTimestampBindingAndDuplicateJSONKeys(t *testing.T) {
+	t.Parallel()
+
+	effTime := time.Date(2026, 6, 30, 12, 0, 0, 0, time.UTC)
+	effMeta, err := EmbedEffectiveAtMetadata([]byte(`{"memo":"period_cutoff","qty":1000}`), effTime)
+	if err != nil {
+		t.Fatalf("EmbedEffectiveAtMetadata: %v", err)
+	}
+
+	const n = 4
+	var prev [32]byte
+	hashes := make([][32]byte, n)
+	var plainBundle, effBundle AuditProofBundle
+
+	for seq := uint64(1); seq <= n; seq++ {
+		idem := fmt.Sprintf("ts-idem-%d", seq)
+		id := DeterministicID("jrn", "t_ts", idem)
+		legs := []Leg{
+			{AccountID: "acct_src", Direction: Debit, AmountMinor: 500},
+			{AccountID: "acct_dst", Direction: Credit, AmountMinor: 500},
+		}
+		meta := []byte("{}")
+		var effPtr *time.Time
+		if seq == 3 {
+			meta = effMeta
+			e := effTime
+			effPtr = &e
+		}
+		ns := int64(1_780_000_000_000_000_000) + int64(seq)*1_000_000
+		h := ComputeEntryHash(seq, prev, id, EntryTransfer, "t_ts", idem, "", "USD", ns, meta, legs)
+		hashes[seq-1] = h
+
+		entry := JournalEntry{
+			EntryID:        id,
+			TenantID:       "t_ts",
+			Seq:            seq,
+			EntryType:      EntryTransfer,
+			IdempotencyKey: idem,
+			Currency:       "USD",
+			Legs:           legs,
+			MetadataJSON:   json.RawMessage(append([]byte(nil), meta...)),
+			EffectiveAt:    effPtr,
+			PrevHash:       hex.EncodeToString(prev[:]),
+			EntryHash:      hex.EncodeToString(h[:]),
+			CommittedAt:    time.Unix(0, ns).UTC(),
+		}
+		if seq == 2 {
+			plainBundle = AuditProofBundle{
+				ProofVersion:      AuditProofVersion,
+				TenantID:          "t_ts",
+				UpToSeq:           n,
+				Entry:             entry,
+				EntryCommittedNs:  ns,
+				EntryMetadataJSON: string(meta),
+			}
+		}
+		if seq == 3 {
+			effBundle = AuditProofBundle{
+				ProofVersion:      AuditProofVersion,
+				TenantID:          "t_ts",
+				UpToSeq:           n,
+				Entry:             entry,
+				EntryCommittedNs:  ns,
+				EntryMetadataJSON: string(meta),
+			}
+		}
+		prev = h
+	}
+
+	root := ComputeMerkleRoot(hashes)
+	rootHex := hex.EncodeToString(root[:])
+	headHex := hex.EncodeToString(hashes[n-1][:])
+
+	incPlain, err := BuildMerkleInclusionProof(hashes, 1)
+	if err != nil {
+		t.Fatalf("BuildMerkleInclusionProof plain: %v", err)
+	}
+	plainBundle.HeadHash = headHex
+	plainBundle.MerkleRoot = rootHex
+	plainBundle.InclusionProof = incPlain
+
+	incEff, err := BuildMerkleInclusionProof(hashes, 2)
+	if err != nil {
+		t.Fatalf("BuildMerkleInclusionProof eff: %v", err)
+	}
+	effBundle.HeadHash = headHex
+	effBundle.MerkleRoot = rootHex
+	effBundle.InclusionProof = incEff
+
+	// Genuine bundles verify and anchor cleanly.
+	if res, err := VerifyAuditProofAnchored(plainBundle, AnchorVerifyOptions{ExpectRoot: rootHex}); err != nil || !res.Verified || res.Status != "ANCHORED" {
+		t.Fatalf("genuine plain bundle failed: res=%+v err=%v", res, err)
+	}
+	if res, err := VerifyAuditProofAnchored(effBundle, AnchorVerifyOptions{ExpectRoot: rootHex}); err != nil || !res.Verified || res.Status != "ANCHORED" {
+		t.Fatalf("genuine effective-dated bundle failed: res=%+v err=%v", res, err)
+	}
+
+	// Forged committed_at (future year, +1ns skew, and omitted zero timestamp) MUST fail closed.
+	for _, tc := range []struct {
+		name string
+		ts   time.Time
+	}{
+		{name: "future_year", ts: time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{name: "plus_one_ns", ts: effBundle.Entry.CommittedAt.Add(time.Nanosecond)},
+		{name: "zero_time", ts: time.Time{}},
+	} {
+		tampered := effBundle
+		tampered.Entry.CommittedAt = tc.ts
+		res, err := VerifyAuditProofAnchored(tampered, AnchorVerifyOptions{ExpectRoot: rootHex})
+		if !errors.Is(err, ErrIntegrityViolation) || res.Verified || res.Anchored || res.Status != "INVALID" {
+			t.Fatalf("forged committed_at (%s) must fail closed: res=%+v err=%v", tc.name, res, err)
+		}
+	}
+
+	// Forged effective_at (past date, +1ns skew, and stripped nil) on effective-dated entry MUST fail closed.
+	for _, tc := range []struct {
+		name string
+		eff  *time.Time
+	}{
+		{name: "forged_past", eff: func() *time.Time { v := time.Date(1999, 12, 31, 0, 0, 0, 0, time.UTC); return &v }()},
+		{name: "plus_one_ns", eff: func() *time.Time { v := effTime.Add(time.Nanosecond); return &v }()},
+		{name: "stripped_nil", eff: nil},
+	} {
+		tampered := effBundle
+		tampered.Entry.EffectiveAt = tc.eff
+		res, err := VerifyAuditProofAnchored(tampered, AnchorVerifyOptions{ExpectRoot: rootHex})
+		if !errors.Is(err, ErrIntegrityViolation) || res.Verified || res.Anchored || res.Status != "INVALID" {
+			t.Fatalf("forged effective_at (%s) must fail closed: res=%+v err=%v", tc.name, res, err)
+		}
+	}
+
+	// Spurious effective_at injected on an entry with no _effective_at metadata MUST fail closed.
+	spurious := plainBundle
+	injectedEff := time.Date(1999, 12, 31, 0, 0, 0, 0, time.UTC)
+	spurious.Entry.EffectiveAt = &injectedEff
+	if res, err := VerifyAuditProofAnchored(spurious, AnchorVerifyOptions{ExpectRoot: rootHex}); !errors.Is(err, ErrIntegrityViolation) || res.Verified || res.Status != "INVALID" {
+		t.Fatalf("spurious effective_at on plain entry must fail closed: res=%+v err=%v", res, err)
+	}
+
+	// Duplicate keys in advisory entry.metadata MUST fail closed even when the last key matches genuine metadata.
+	dupMeta := effBundle
+	dupMeta.Entry.MetadataJSON = json.RawMessage(`{"_effective_at":"1999-12-31T00:00:00Z","_effective_at":"2026-06-30T12:00:00Z","memo":"period_cutoff","qty":1000}`)
+	if err := VerifyAuditProof(dupMeta); !errors.Is(err, ErrIntegrityViolation) {
+		t.Fatalf("expected ErrIntegrityViolation on duplicate _effective_at key in entry.metadata, got %v", err)
+	}
+
+	// Stripping entry.metadata on a non-empty entry_metadata_json MUST fail closed.
+	strippedMeta := effBundle
+	strippedMeta.Entry.MetadataJSON = nil
+	if err := VerifyAuditProof(strippedMeta); !errors.Is(err, ErrIntegrityViolation) {
+		t.Fatalf("expected ErrIntegrityViolation when entry.metadata is stripped, got %v", err)
+	}
+
+	// ValidateNoDuplicateJSONKeys rejects nested duplicates while accepting genuine serialized bundles.
+	rawGenuine, err := json.MarshalIndent(effBundle, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent: %v", err)
+	}
+	if err := ValidateNoDuplicateJSONKeys(rawGenuine); err != nil {
+		t.Fatalf("ValidateNoDuplicateJSONKeys rejected genuine bundle: %v", err)
+	}
+	for _, dupJSON := range []string{
+		`{"a":1,"a":2}`,
+		`{"outer":{"x":1,"x":1}}`,
+		`{"arr":[{"k":"v1","k":"v2"}]}`,
+	} {
+		if err := ValidateNoDuplicateJSONKeys([]byte(dupJSON)); err == nil {
+			t.Fatalf("ValidateNoDuplicateJSONKeys accepted duplicate-key JSON %s", dupJSON)
+		}
+	}
+}

@@ -260,4 +260,20 @@ BEFORE DELETE ON ledger_postings
 BEGIN
     SELECT RAISE(ABORT, 'ledger: ledger_postings is append-only; DELETE prohibited');
 END;
+
+CREATE TRIGGER IF NOT EXISTS trg_scheduled_entries_guard_update
+BEFORE UPDATE ON scheduled_entries
+WHEN OLD.status <> 'pending'
+   OR NEW.status NOT IN ('posted', 'failed', 'canceled')
+   OR NEW.tenant_id <> OLD.tenant_id
+   OR NEW.schedule_id <> OLD.schedule_id
+   OR NEW.idempotency_key <> OLD.idempotency_key
+   OR NEW.currency <> OLD.currency
+   OR NEW.legs_json <> OLD.legs_json
+   OR NEW.metadata_json <> OLD.metadata_json
+   OR NEW.effective_ns <> OLD.effective_ns
+   OR NEW.created_ns <> OLD.created_ns
+BEGIN
+    SELECT RAISE(ABORT, 'ledger: scheduled_entries allows only pending -> posted|failed|canceled with immutable payload');
+END;
 `
